@@ -45,7 +45,11 @@ fn var(name: &str) -> Option<String> {
 
 fn num<T: std::str::FromStr>(name: &str, default: T) -> Result<T> {
     match var(name) {
-        Some(v) => v.trim().parse().ok().with_context(|| format!("{name} must be a number, got {v:?}")),
+        Some(v) => v
+            .trim()
+            .parse()
+            .ok()
+            .with_context(|| format!("{name} must be a number, got {v:?}")),
         None => Ok(default),
     }
 }
@@ -57,12 +61,21 @@ impl Settings {
             redis_url: var("REDIS_URL").unwrap_or_else(|| "redis://127.0.0.1:6379".into()),
             prefix: var("REDIS_PREFIX").unwrap_or_else(|| "mb".into()),
             bind: var("BIND").unwrap_or_else(|| "0.0.0.0:8080".into()),
-            api_keys: var("API_KEYS").map(|v| v.split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect()).unwrap_or_default(),
+            api_keys: var("API_KEYS")
+                .map(|v| {
+                    v.split(',')
+                        .map(|k| k.trim().to_string())
+                        .filter(|k| !k.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
             max_upload_bytes: num::<u64>("MAX_UPLOAD_MB", 2048)? << 20,
             max_code_bytes: num::<usize>("MAX_CODE_KB", 256)? << 10,
             max_inputs: num("MAX_INPUTS", 16)?,
             max_queue: num("MAX_QUEUE", 10_000)?,
-            minibox_bin: var("MINIBOX_BIN").unwrap_or_else(|| "/usr/local/bin/minibox".into()).into(),
+            minibox_bin: var("MINIBOX_BIN")
+                .unwrap_or_else(|| "/usr/local/bin/minibox".into())
+                .into(),
             share_root: var("SHARE_ROOT").map(PathBuf::from),
             slots: num("WORKER_SLOTS", 1)?,
             default_timeout_s: num("DEFAULT_TIMEOUT_S", 60)?,
@@ -72,7 +85,10 @@ impl Settings {
             upload_ttl_days: num("UPLOAD_TTL_DAYS", 7)?,
             work_mb: num("SANDBOX_WORK_MB", 512)?,
             tmp_mb: num("SANDBOX_TMP_MB", 256)?,
-            mem_mb: var("SANDBOX_MEM_MB").map(|v| v.parse()).transpose().context("SANDBOX_MEM_MB")?,
+            mem_mb: var("SANDBOX_MEM_MB")
+                .map(|v| v.parse())
+                .transpose()
+                .context("SANDBOX_MEM_MB")?,
             nproc: num("SANDBOX_NPROC", 256)?,
             required_layers: var("REQUIRED_LAYERS")
                 .unwrap_or_else(|| "namespaces,landlock,seccomp,sentry".into())
@@ -87,11 +103,13 @@ impl Settings {
 
     /// How long an unused upload is kept, or None to keep uploads forever.
     pub fn upload_ttl(&self) -> Option<std::time::Duration> {
-        (self.upload_ttl_days > 0).then(|| std::time::Duration::from_secs(self.upload_ttl_days * 24 * 3600))
+        (self.upload_ttl_days > 0)
+            .then(|| std::time::Duration::from_secs(self.upload_ttl_days * 24 * 3600))
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.slots == 0 || self.max_timeout_s == 0 || self.default_timeout_s > self.max_timeout_s {
+        if self.slots == 0 || self.max_timeout_s == 0 || self.default_timeout_s > self.max_timeout_s
+        {
             bail!("WORKER_SLOTS must be >= 1 and DEFAULT_TIMEOUT_S <= MAX_TIMEOUT_S");
         }
         for l in &self.required_layers {
@@ -99,14 +117,23 @@ impl Settings {
                 bail!("REQUIRED_LAYERS: unknown layer {l:?}");
             }
         }
-        if !self.prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        if !self
+            .prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
             bail!("REDIS_PREFIX may only contain letters, digits, - and _");
         }
         Ok(())
     }
 
     /// Defaults for tests: everything local, no auth.
-    pub fn for_tests(data_dir: PathBuf, redis_url: String, prefix: String, minibox_bin: PathBuf) -> Settings {
+    pub fn for_tests(
+        data_dir: PathBuf,
+        redis_url: String,
+        prefix: String,
+        minibox_bin: PathBuf,
+    ) -> Settings {
         Settings {
             data_dir,
             redis_url,
@@ -129,7 +156,12 @@ impl Settings {
             tmp_mb: 64,
             mem_mb: None,
             nproc: 256,
-            required_layers: vec!["namespaces".into(), "landlock".into(), "seccomp".into(), "sentry".into()],
+            required_layers: vec![
+                "namespaces".into(),
+                "landlock".into(),
+                "seccomp".into(),
+                "sentry".into(),
+            ],
         }
     }
 }
@@ -156,7 +188,10 @@ mod tests {
     fn upload_ttl() {
         let mut s = Settings::for_tests("/d".into(), "redis://x".into(), "t".into(), "/m".into());
         s.upload_ttl_days = 3;
-        assert_eq!(s.upload_ttl(), Some(std::time::Duration::from_secs(3 * 86400)));
+        assert_eq!(
+            s.upload_ttl(),
+            Some(std::time::Duration::from_secs(3 * 86400))
+        );
         s.upload_ttl_days = 0;
         assert_eq!(s.upload_ttl(), None, "0 keeps uploads forever");
     }

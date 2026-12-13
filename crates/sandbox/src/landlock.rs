@@ -29,7 +29,7 @@ pub const FS_MAKE_SYM: u64 = 1 << 12;
 pub const FS_REFER: u64 = 1 << 13; // ABI 2
 pub const FS_TRUNCATE: u64 = 1 << 14; // ABI 3
 pub const FS_IOCTL_DEV: u64 = 1 << 15; // ABI 5
-// Network rights (ABI 4).
+                                       // Network rights (ABI 4).
 const NET_BIND_TCP: u64 = 1 << 0;
 const NET_CONNECT_TCP: u64 = 1 << 1;
 // Scopes (ABI 6).
@@ -51,7 +51,14 @@ struct PathBeneathAttr {
 
 /// Highest Landlock ABI the running kernel supports (0 = none).
 pub fn abi() -> i32 {
-    let r = unsafe { libc::syscall(SYS_CREATE_RULESET, std::ptr::null::<RulesetAttr>(), 0usize, CREATE_RULESET_VERSION) };
+    let r = unsafe {
+        libc::syscall(
+            SYS_CREATE_RULESET,
+            std::ptr::null::<RulesetAttr>(),
+            0usize,
+            CREATE_RULESET_VERSION,
+        )
+    };
     if r < 0 {
         0
     } else {
@@ -84,13 +91,24 @@ const FILE_RIGHTS: u64 = FS_EXECUTE | FS_WRITE_FILE | FS_READ_FILE | FS_TRUNCATE
 pub fn restrict(rw_dirs: &[&str], rw_files: &[&str]) -> Result<i32, String> {
     let abi = abi();
     if abi < 1 {
-        return Err("Landlock is not available in this kernel (needs 5.13+ with landlock in the LSM list)".into());
+        return Err(
+            "Landlock is not available in this kernel (needs 5.13+ with landlock in the LSM list)"
+                .into(),
+        );
     }
     let all = fs_rights(abi);
     let attr = RulesetAttr {
         handled_access_fs: all,
-        handled_access_net: if abi >= 4 { NET_BIND_TCP | NET_CONNECT_TCP } else { 0 },
-        scoped: if abi >= 6 { SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL } else { 0 },
+        handled_access_net: if abi >= 4 {
+            NET_BIND_TCP | NET_CONNECT_TCP
+        } else {
+            0
+        },
+        scoped: if abi >= 6 {
+            SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL
+        } else {
+            0
+        },
     };
     let size = match abi {
         1..=3 => 8,
@@ -109,7 +127,11 @@ pub fn restrict(rw_dirs: &[&str], rw_files: &[&str]) -> Result<i32, String> {
         add_rule(&ruleset, d, all)?;
     }
     for f in rw_files {
-        add_rule(&ruleset, f, (FS_READ_FILE | FS_WRITE_FILE | FS_TRUNCATE) & all & FILE_RIGHTS)?;
+        add_rule(
+            &ruleset,
+            f,
+            (FS_READ_FILE | FS_WRITE_FILE | FS_TRUNCATE) & all & FILE_RIGHTS,
+        )?;
     }
     if unsafe { libc::syscall(SYS_RESTRICT_SELF, ruleset.as_raw_fd(), 0u32) } != 0 {
         return Err(last_err("landlock_restrict_self"));
@@ -127,9 +149,18 @@ fn add_rule(ruleset: &OwnedFd, path: &str, access: u64) -> Result<(), String> {
         return Err(last_err(format!("landlock: open {path}")));
     }
     let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-    let attr = PathBeneathAttr { allowed_access: access, parent_fd: fd.as_raw_fd() };
+    let attr = PathBeneathAttr {
+        allowed_access: access,
+        parent_fd: fd.as_raw_fd(),
+    };
     let r = unsafe {
-        libc::syscall(SYS_ADD_RULE, ruleset.as_raw_fd(), RULE_PATH_BENEATH, &attr as *const PathBeneathAttr, 0u32)
+        libc::syscall(
+            SYS_ADD_RULE,
+            ruleset.as_raw_fd(),
+            RULE_PATH_BENEATH,
+            &attr as *const PathBeneathAttr,
+            0u32,
+        )
     };
     if r != 0 {
         return Err(last_err(format!("landlock_add_rule {path}")));

@@ -10,7 +10,9 @@ const USAGE: &str = "usage: boxd <api|worker|all>\n\n  api     serve the HTTP AP
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
         .init();
     let mode = std::env::args().nth(1).unwrap_or_default();
     if !matches!(mode.as_str(), "api" | "worker" | "all") {
@@ -22,7 +24,8 @@ async fn main() -> Result<()> {
     // SIGTERM/SIGINT: stop taking work, finish what's running, exit.
     let (tx, rx) = watch::channel(false);
     tokio::spawn(async move {
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("signal handler");
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("signal handler");
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = term.recv() => {}

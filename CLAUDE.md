@@ -59,7 +59,8 @@ Implementation notes:
   Escape tests run every attack goal under each layer configuration.
 - `deploy/e2e.sh` runs the docker compose deployment: 50 jobs on 3 workers, then a worker is killed mid-job and the job is re-queued, then the example client's smoke test.
 - Verified on Docker Desktop, arm64, kernel 7.0, Landlock ABI 8.
-- GitHub Actions (`.github/workflows/test.yml`) runs `dev/test.sh` on x86_64 and arm64 Ubuntu 24.04, then `deploy/e2e.sh` on x86_64.
+- GitHub Actions (`.github/workflows/test.yml`): a lint job (`cargo fmt --check`, `cargo clippy -D warnings`), `dev/test.sh` on x86_64 and arm64 Ubuntu 24.04, then `deploy/e2e.sh` on x86_64.
+- Code is `rustfmt`-formatted (default settings); run `dev/shell.sh -c 'cargo fmt --all'` before committing.
 
 ## Known limits
 - The kernel is shared: use a Kata/Firecracker runtime class for that layer.
@@ -69,6 +70,5 @@ Implementation notes:
 
 ## Not built yet / open questions
 - `docs/review-and-queue-plan.md`: review findings are fixed; its standalone (no-Redis) queue design is deferred.
-- Rust formatting (`cargo fmt`) not yet applied repo-wide; planned as a separate commit with a CI check.
 - The LLM side (tool definition, retries on stderr, number verifier) from the original plan. It should call this service's API.
 - Which LLM provider/SDK, and where it deploys (which Kubernetes or Docker host).

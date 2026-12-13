@@ -10,7 +10,11 @@ fn sales(t: &TempDir) -> String {
     let code = format!(
         "import polars as pl; n=100_000; pl.DataFrame({{'id': range(n), 'region': ['north','south','east','west']*(n//4), 'amount': [i%100 for i in range(n)]}}).write_parquet('{path}')"
     );
-    let ok = Command::new(RUNTIME_PY).args(["-c", &code]).status().expect("runtime python (run via dev/test.sh)").success();
+    let ok = Command::new(RUNTIME_PY)
+        .args(["-c", &code])
+        .status()
+        .expect("runtime python (run via dev/test.sh)")
+        .success();
     assert!(ok);
     path
 }
@@ -30,16 +34,38 @@ json.dump({"by_region": by, "total": int(total), "rows": df.height}, open("/work
 "#,
     );
     let out = format!("{}/out", t.s());
-    let o = minibox(&["--input", &format!("data.parquet={data}"), "--job", &job, "--out", &out, "--json", "--", "python", "-I", "-B", "/job/main.py"]);
+    let o = minibox(&[
+        "--input",
+        &format!("data.parquet={data}"),
+        "--job",
+        &job,
+        "--out",
+        &out,
+        "--json",
+        "--",
+        "python",
+        "-I",
+        "-B",
+        "/job/main.py",
+    ]);
     let r = o.report();
     assert_eq!(r["status"], "exited", "{r}");
     assert_eq!(r["exit_code"], 0, "{r}");
-    let res: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{out}/result.json")).unwrap()).unwrap();
+    let res: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(format!("{out}/result.json")).unwrap())
+            .unwrap();
     assert_eq!(res["rows"], 100_000);
     assert_eq!(res["total"], 4_950_000);
     assert_eq!(res["by_region"]["north"], 1_200_000);
     let layers = &r["layers"];
-    assert_eq!((layers["namespaces"].as_bool(), layers["seccomp"].as_bool(), layers["sentry"].as_bool()), (Some(true), Some(true), Some(true)));
+    assert_eq!(
+        (
+            layers["namespaces"].as_bool(),
+            layers["seccomp"].as_bool(),
+            layers["sentry"].as_bool()
+        ),
+        (Some(true), Some(true), Some(true))
+    );
     assert!(layers["landlock_abi"].as_i64().unwrap() >= 1);
 }
 
@@ -47,15 +73,31 @@ json.dump({"by_region": by, "total": int(total), "rows": df.height}, open("/work
 fn sql_job() {
     let t = TempDir::new("sql");
     let data = sales(&t);
-    let q = t.file("query.sql", "select region, count(*) as n from data group by 1 order by 1");
+    let q = t.file(
+        "query.sql",
+        "select region, count(*) as n from data group by 1 order by 1",
+    );
     let out = format!("{}/out", t.s());
     let o = minibox(&[
-        "--input", &format!("data.parquet={data}"), "--job", &format!("query.sql={q}"), "--out", &out, "--json",
-        "--", "python", "-I", "-B", "/opt/runtime/sql_runner.py", "/job/query.sql",
+        "--input",
+        &format!("data.parquet={data}"),
+        "--job",
+        &format!("query.sql={q}"),
+        "--out",
+        &out,
+        "--json",
+        "--",
+        "python",
+        "-I",
+        "-B",
+        "/opt/runtime/sql_runner.py",
+        "/job/query.sql",
     ]);
     let r = o.report();
     assert_eq!(r["exit_code"], 0, "{r}");
-    let res: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(format!("{out}/result.json")).unwrap()).unwrap();
+    let res: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(format!("{out}/result.json")).unwrap())
+            .unwrap();
     assert_eq!(res["row_count"], 4);
     assert_eq!(res["rows"][0]["region"], "east");
     assert_eq!(res["rows"][0]["n"], 25_000);
@@ -67,9 +109,24 @@ fn sql_cannot_read_outside_input() {
     let t = TempDir::new("sqlx");
     let data = sales(&t);
     let q = t.file("query.sql", "select * from read_csv('/etc/passwd')");
-    let o = minibox(&["--input", &format!("data.parquet={data}"), "--job", &format!("query.sql={q}"), "--", "python", "-I", "-B", "/opt/runtime/sql_runner.py", "/job/query.sql"]);
+    let o = minibox(&[
+        "--input",
+        &format!("data.parquet={data}"),
+        "--job",
+        &format!("query.sql={q}"),
+        "--",
+        "python",
+        "-I",
+        "-B",
+        "/opt/runtime/sql_runner.py",
+        "/job/query.sql",
+    ]);
     assert_ne!(o.code, 0);
-    assert!(o.stderr.contains("Permission Error") || o.stderr.contains("disabled"), "{}", o.stderr);
+    assert!(
+        o.stderr.contains("Permission Error") || o.stderr.contains("disabled"),
+        "{}",
+        o.stderr
+    );
 }
 
 #[test]
@@ -88,7 +145,14 @@ fn temp_files_and_var_tmp() {
 #[test]
 fn exit_codes_stdin_and_env() {
     assert_eq!(minibox(&["--", "sh", "-c", "exit 7"]).code, 7);
-    let o = minibox(&["--env", "MODE=test", "--", "sh", "-c", "cat; echo \"[$MODE] $HOME $(pwd) $(id -un)\""]);
+    let o = minibox(&[
+        "--env",
+        "MODE=test",
+        "--",
+        "sh",
+        "-c",
+        "cat; echo \"[$MODE] $HOME $(pwd) $(id -un)\"",
+    ]);
     assert_eq!(o.stdout, "[test] /work /work sandbox\n", "{}", o.stderr);
     let o = minibox(&["--json", "--", "sh", "-c", "kill -9 $$"]);
     assert_eq!(o.report()["signal"], 9);
@@ -102,7 +166,14 @@ fn directory_inputs() {
     let t = TempDir::new("dir");
     t.file("ds/part=1/a.txt", "one");
     t.file("ds/part=2/b.txt", "two");
-    let o = minibox(&["--input", &format!("ds={}/ds", t.s()), "--", "sh", "-c", "cat /input/ds/part=1/a.txt /input/ds/part=2/b.txt"]);
+    let o = minibox(&[
+        "--input",
+        &format!("ds={}/ds", t.s()),
+        "--",
+        "sh",
+        "-c",
+        "cat /input/ds/part=1/a.txt /input/ds/part=2/b.txt",
+    ]);
     assert_eq!((o.code, o.stdout.as_str()), (0, "onetwo"), "{}", o.stderr);
 }
 
@@ -117,7 +188,10 @@ fn bad_configurations_fail_cleanly() {
 
 #[test]
 fn check_reports_all_layers() {
-    let o = Command::new(env!("CARGO_BIN_EXE_minibox")).arg("check").output().unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_minibox"))
+        .arg("check")
+        .output()
+        .unwrap();
     let s = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "{s}");
     assert!(s.contains("ok: all layers active"), "{s}");

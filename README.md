@@ -191,7 +191,7 @@ dev/smoke.sh       # (inside dev/shell.sh) Python/SQL/shell jobs over a 1M-row f
 deploy/e2e.sh      # full docker compose deployment test
 ```
 
-CI (`.github/workflows/test.yml`) runs `dev/test.sh` on x86_64 and arm64 Ubuntu 24.04 runners, then `deploy/e2e.sh` on x86_64.
+CI (`.github/workflows/test.yml`) checks formatting (`cargo fmt`) and lints (`cargo clippy -D warnings`), runs `dev/test.sh` on x86_64 and arm64 Ubuntu 24.04 runners, then `deploy/e2e.sh` on x86_64.
 
 Tests:
 - `crates/sandbox/tests/escape.rs`: hostile code. Each attack goal runs under every layer configuration.

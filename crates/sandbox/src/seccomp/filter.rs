@@ -53,7 +53,12 @@ impl Options {
 }
 
 fn stmt(code: u16, k: u32) -> sock_filter {
-    sock_filter { code, jt: 0, jf: 0, k }
+    sock_filter {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
 }
 fn jump(code: u16, k: u32, jt: u8, jf: u8) -> sock_filter {
     sock_filter { code, jt, jf, k }
@@ -102,7 +107,11 @@ pub fn build(o: &Options) -> Vec<sock_filter> {
         p.push(stmt(RET_K, RET_KILL_PROCESS));
     }
 
-    let open_ret = if o.notify_opens { RET_USER_NOTIF } else { RET_ALLOW };
+    let open_ret = if o.notify_opens {
+        RET_USER_NOTIF
+    } else {
+        RET_ALLOW
+    };
     each(&mut p, table::OPENS, open_ret);
     each(&mut p, table::OPENS_ARCH, open_ret);
     each(&mut p, table::FALLBACK, errno(libc::ENOSYS));
@@ -121,17 +130,36 @@ pub fn build(o: &Options) -> Vec<sock_filter> {
     );
     // Sockets: AF_UNIX only (there is no network in the namespace anyway).
     for nr in [libc::SYS_socket, libc::SYS_socketpair] {
-        guarded(&mut p, nr, arg_in(OFF_ARG0_LO, &[libc::AF_UNIX as u32], errno(libc::EAFNOSUPPORT)));
+        guarded(
+            &mut p,
+            nr,
+            arg_in(
+                OFF_ARG0_LO,
+                &[libc::AF_UNIX as u32],
+                errno(libc::EAFNOSUPPORT),
+            ),
+        );
     }
     // ioctl: terminal queries and fd flags only.
     let ioctls: Vec<u32> = table::IOCTLS.iter().map(|&(v, _)| v).collect();
-    guarded(&mut p, libc::SYS_ioctl, arg_in(OFF_ARG1_LO, &ioctls, errno(libc::ENOTTY)));
+    guarded(
+        &mut p,
+        libc::SYS_ioctl,
+        arg_in(OFF_ARG1_LO, &ioctls, errno(libc::ENOTTY)),
+    );
 
     each(&mut p, table::ALLOW, RET_ALLOW);
     each(&mut p, table::ALLOW_NEW, RET_ALLOW);
     each(&mut p, table::ALLOW_ARCH, RET_ALLOW);
 
-    p.push(stmt(RET_K, if o.learn { RET_USER_NOTIF } else { errno(libc::ENOSYS) }));
+    p.push(stmt(
+        RET_K,
+        if o.learn {
+            RET_USER_NOTIF
+        } else {
+            errno(libc::ENOSYS)
+        },
+    ));
     p
 }
 
@@ -141,13 +169,31 @@ const SECCOMP_FILTER_FLAG_NEW_LISTENER: libc::c_ulong = 1 << 3;
 /// Install the filter on the calling thread. Returns the notification
 /// listener when one was requested. Needs PR_SET_NO_NEW_PRIVS first.
 pub fn install(prog: &[sock_filter], listener: bool) -> Result<Option<OwnedFd>, String> {
-    let fprog = libc::sock_fprog { len: prog.len() as u16, filter: prog.as_ptr() as *mut _ };
-    let flags = if listener { SECCOMP_FILTER_FLAG_NEW_LISTENER } else { 0 };
-    let r = unsafe { libc::syscall(libc::SYS_seccomp, SECCOMP_SET_MODE_FILTER, flags, &fprog as *const libc::sock_fprog) };
+    let fprog = libc::sock_fprog {
+        len: prog.len() as u16,
+        filter: prog.as_ptr() as *mut _,
+    };
+    let flags = if listener {
+        SECCOMP_FILTER_FLAG_NEW_LISTENER
+    } else {
+        0
+    };
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            SECCOMP_SET_MODE_FILTER,
+            flags,
+            &fprog as *const libc::sock_fprog,
+        )
+    };
     if r < 0 {
         return Err(last_err("installing seccomp filter"));
     }
-    Ok(if listener { Some(unsafe { OwnedFd::from_raw_fd(r as i32) }) } else { None })
+    Ok(if listener {
+        Some(unsafe { OwnedFd::from_raw_fd(r as i32) })
+    } else {
+        None
+    })
 }
 
 #[cfg(test)]
@@ -187,7 +233,10 @@ mod tests {
     }
 
     fn prog() -> Vec<sock_filter> {
-        build(&Options { notify_opens: true, learn: false })
+        build(&Options {
+            notify_opens: true,
+            learn: false,
+        })
     }
 
     #[test]
@@ -198,8 +247,15 @@ mod tests {
         assert_eq!(eval(&p, libc::SYS_openat2, [0, 0]), errno(libc::ENOSYS));
         assert_eq!(eval(&p, libc::SYS_ptrace, [0, 0]), errno(libc::EPERM));
         assert_eq!(eval(&p, libc::SYS_pidfd_getfd, [0, 0]), errno(libc::EPERM));
-        assert_eq!(eval(&p, libc::SYS_io_uring_setup, [0, 0]), errno(libc::EPERM));
-        assert_eq!(eval(&p, 999_999, [0, 0]), errno(libc::ENOSYS), "unknown syscalls are refused");
+        assert_eq!(
+            eval(&p, libc::SYS_io_uring_setup, [0, 0]),
+            errno(libc::EPERM)
+        );
+        assert_eq!(
+            eval(&p, 999_999, [0, 0]),
+            errno(libc::ENOSYS),
+            "unknown syscalls are refused"
+        );
     }
 
     #[test]
@@ -207,33 +263,86 @@ mod tests {
         let p = prog();
         let thread = (libc::CLONE_VM | libc::CLONE_THREAD | libc::CLONE_SIGHAND) as u64;
         assert_eq!(eval(&p, libc::SYS_clone, [thread, 0]), RET_ALLOW);
-        assert_eq!(eval(&p, libc::SYS_clone, [libc::CLONE_NEWUSER as u64, 0]), errno(libc::EPERM));
-        assert_eq!(eval(&p, libc::SYS_clone, [0x80, 0]), errno(libc::EPERM), "CLONE_NEWTIME");
-        assert_eq!(eval(&p, libc::SYS_socket, [libc::AF_UNIX as u64, 0]), RET_ALLOW);
-        assert_eq!(eval(&p, libc::SYS_socket, [libc::AF_INET as u64, 0]), errno(libc::EAFNOSUPPORT));
-        assert_eq!(eval(&p, libc::SYS_socket, [libc::AF_NETLINK as u64, 0]), errno(libc::EAFNOSUPPORT));
-        assert_eq!(eval(&p, libc::SYS_socketpair, [libc::AF_INET6 as u64, 0]), errno(libc::EAFNOSUPPORT));
+        assert_eq!(
+            eval(&p, libc::SYS_clone, [libc::CLONE_NEWUSER as u64, 0]),
+            errno(libc::EPERM)
+        );
+        assert_eq!(
+            eval(&p, libc::SYS_clone, [0x80, 0]),
+            errno(libc::EPERM),
+            "CLONE_NEWTIME"
+        );
+        assert_eq!(
+            eval(&p, libc::SYS_socket, [libc::AF_UNIX as u64, 0]),
+            RET_ALLOW
+        );
+        assert_eq!(
+            eval(&p, libc::SYS_socket, [libc::AF_INET as u64, 0]),
+            errno(libc::EAFNOSUPPORT)
+        );
+        assert_eq!(
+            eval(&p, libc::SYS_socket, [libc::AF_NETLINK as u64, 0]),
+            errno(libc::EAFNOSUPPORT)
+        );
+        assert_eq!(
+            eval(&p, libc::SYS_socketpair, [libc::AF_INET6 as u64, 0]),
+            errno(libc::EAFNOSUPPORT)
+        );
         assert_eq!(eval(&p, libc::SYS_ioctl, [1, 0x5401]), RET_ALLOW, "TCGETS");
-        assert_eq!(eval(&p, libc::SYS_ioctl, [1, 0x5412]), errno(libc::ENOTTY), "TIOCSTI");
+        assert_eq!(
+            eval(&p, libc::SYS_ioctl, [1, 0x5412]),
+            errno(libc::ENOTTY),
+            "TIOCSTI"
+        );
     }
 
     #[test]
     fn modes() {
-        let plain = build(&Options { notify_opens: false, learn: false });
+        let plain = build(&Options {
+            notify_opens: false,
+            learn: false,
+        });
         assert_eq!(eval(&plain, libc::SYS_openat, [0, 0]), RET_ALLOW);
-        let learn = build(&Options { notify_opens: false, learn: true });
+        let learn = build(&Options {
+            notify_opens: false,
+            learn: true,
+        });
         assert_eq!(eval(&learn, 999_999, [0, 0]), RET_USER_NOTIF);
-        assert!(prog().len() < 4096, "BPF programs are limited to 4096 instructions");
+        assert!(
+            prog().len() < 4096,
+            "BPF programs are limited to 4096 instructions"
+        );
     }
 
     #[test]
     fn tables_are_disjoint() {
-        let allow: HashSet<i64> = table::ALLOW.iter().chain(table::ALLOW_NEW).chain(table::ALLOW_ARCH).map(|t| t.0).collect();
-        for &(nr, name) in table::DENY.iter().chain(table::FALLBACK).chain(table::OPENS).chain(table::OPENS_ARCH) {
-            assert!(!allow.contains(&nr), "{name} is both allowed and special-cased");
+        let allow: HashSet<i64> = table::ALLOW
+            .iter()
+            .chain(table::ALLOW_NEW)
+            .chain(table::ALLOW_ARCH)
+            .map(|t| t.0)
+            .collect();
+        for &(nr, name) in table::DENY
+            .iter()
+            .chain(table::FALLBACK)
+            .chain(table::OPENS)
+            .chain(table::OPENS_ARCH)
+        {
+            assert!(
+                !allow.contains(&nr),
+                "{name} is both allowed and special-cased"
+            );
         }
-        for nr in [libc::SYS_clone, libc::SYS_socket, libc::SYS_socketpair, libc::SYS_ioctl] {
-            assert!(!allow.contains(&nr), "argument-checked syscall {nr} must not be in ALLOW");
+        for nr in [
+            libc::SYS_clone,
+            libc::SYS_socket,
+            libc::SYS_socketpair,
+            libc::SYS_ioctl,
+        ] {
+            assert!(
+                !allow.contains(&nr),
+                "argument-checked syscall {nr} must not be in ALLOW"
+            );
         }
     }
 }

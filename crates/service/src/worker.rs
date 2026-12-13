@@ -69,7 +69,12 @@ where
 
 /// Retry `op` with backoff until it succeeds, giving up only once `stop` is
 /// set *and* `attempts_after_stop` more tries have failed.
-pub async fn retry<T, F, Fut>(what: &str, stop: &watch::Receiver<bool>, attempts_after_stop: u32, mut op: F) -> Result<T>
+pub async fn retry<T, F, Fut>(
+    what: &str,
+    stop: &watch::Receiver<bool>,
+    attempts_after_stop: u32,
+    mut op: F,
+) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T>>,
@@ -98,10 +103,18 @@ impl Worker {
     pub async fn new(settings: Arc<Settings>) -> Result<Worker> {
         let store = Store::new(settings.data_dir.clone());
         store.init().await?;
-        let queue = Queue::connect(&settings.redis_url, &settings.prefix, settings.job_ttl_s).await?;
-        let host = std::fs::read_to_string("/etc/hostname").map(|h| h.trim().to_string()).unwrap_or_else(|_| "worker".into());
+        let queue =
+            Queue::connect(&settings.redis_url, &settings.prefix, settings.job_ttl_s).await?;
+        let host = std::fs::read_to_string("/etc/hostname")
+            .map(|h| h.trim().to_string())
+            .unwrap_or_else(|_| "worker".into());
         let id = format!("{host}-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-        Ok(Worker { id, settings, store, queue })
+        Ok(Worker {
+            id,
+            settings,
+            store,
+            queue,
+        })
     }
 
     /// Refuse to start unless the sandbox works here with every required layer.
@@ -129,10 +142,14 @@ impl Worker {
         for slot in 0..self.settings.slots {
             let me = self.clone();
             let stop = shutdown.clone();
-            slots.spawn(supervise(format!("slot {slot}"), shutdown.clone(), move || {
-                let (me, mut stop) = (me.clone(), stop.clone());
-                async move { me.slot(slot, &mut stop).await }
-            }));
+            slots.spawn(supervise(
+                format!("slot {slot}"),
+                shutdown.clone(),
+                move || {
+                    let (me, mut stop) = (me.clone(), stop.clone());
+                    async move { me.slot(slot, &mut stop).await }
+                },
+            ));
         }
         tracing::info!(worker = %self.id, slots = self.settings.slots, "worker started");
         while slots.join_next().await.is_some() {}
@@ -182,7 +199,11 @@ impl Worker {
     /// is recovered by the reaper once this worker is gone.
     pub async fn process(&self, id: &str, stop: &watch::Receiver<bool>) -> Result<()> {
         let token = uuid::Uuid::new_v4().simple().to_string();
-        match retry("starting job", stop, 3, || self.queue.start(id, &self.id, &token)).await? {
+        match retry("starting job", stop, 3, || {
+            self.queue.start(id, &self.id, &token)
+        })
+        .await?
+        {
             Start::Run { attempts } => tracing::info!(job = %id, attempts, "job started"),
             Start::Finished => {
                 tracing::info!(job = %id, "job already finished; skipping");
@@ -199,7 +220,10 @@ impl Worker {
             Err(e) => error_fields(e),
         };
         let fields_ref: Vec<(&str, String)> = fields.iter().map(|(k, v)| (*k, v.clone())).collect();
-        let outcome = retry("committing job outcome", stop, 10, || self.queue.complete(id, &self.id, &token, &fields_ref)).await?;
+        let outcome = retry("committing job outcome", stop, 10, || {
+            self.queue.complete(id, &self.id, &token, &fields_ref)
+        })
+        .await?;
         match outcome {
             Complete::Committed => {
                 if let Ok(spec) = &spec {
@@ -222,7 +246,10 @@ impl Worker {
     /// Run the sandbox for attempt `token`; returns the fields to commit (status first).
     async fn execute(&self, spec: &JobSpec, token: &str) -> Vec<(&'static str, String)> {
         let result = async {
-            let run = self.store.run_dir(&spec.id, Some(token)).expect("valid id and token");
+            let run = self
+                .store
+                .run_dir(&spec.id, Some(token))
+                .expect("valid id and token");
             tokio::fs::create_dir_all(&run).await?;
             // Using an upload keeps it from expiring.
             for id in file_ids(spec) {
@@ -237,7 +264,11 @@ impl Worker {
         match result {
             Ok(report) => {
                 let (state, error) = report.outcome();
-                let mut f = vec![("status", state.as_str().to_string()), ("finished_at", now().to_string()), ("duration_ms", report.duration_ms.to_string())];
+                let mut f = vec![
+                    ("status", state.as_str().to_string()),
+                    ("finished_at", now().to_string()),
+                    ("duration_ms", report.duration_ms.to_string()),
+                ];
                 if let Some(c) = report.exit_code {
                     f.push(("exit_code", c.to_string()));
                 }
@@ -260,9 +291,16 @@ impl Worker {
         loop {
             if last_reap.elapsed() >= REAP_EVERY {
                 last_reap = tokio::time::Instant::now();
-                if self.queue.try_lock("reaper", REAP_EVERY).await.unwrap_or(false) {
+                if self
+                    .queue
+                    .try_lock("reaper", REAP_EVERY)
+                    .await
+                    .unwrap_or(false)
+                {
                     match self.queue.reap(self.settings.max_attempts).await {
-                        Ok(ids) if !ids.is_empty() => tracing::warn!(?ids, "re-queued jobs from a dead worker"),
+                        Ok(ids) if !ids.is_empty() => {
+                            tracing::warn!(?ids, "re-queued jobs from a dead worker")
+                        }
                         Err(e) => tracing::warn!("reaper failed: {e:#}"),
                         _ => {}
                     }
@@ -270,8 +308,19 @@ impl Worker {
             }
             if last_sweep.elapsed() >= SWEEP_EVERY {
                 last_sweep = tokio::time::Instant::now();
-                if self.queue.try_lock("sweep", SWEEP_EVERY).await.unwrap_or(false) {
-                    let n = self.store.sweep(Duration::from_secs(self.settings.job_ttl_s), self.settings.upload_ttl()).await;
+                if self
+                    .queue
+                    .try_lock("sweep", SWEEP_EVERY)
+                    .await
+                    .unwrap_or(false)
+                {
+                    let n = self
+                        .store
+                        .sweep(
+                            Duration::from_secs(self.settings.job_ttl_s),
+                            self.settings.upload_ttl(),
+                        )
+                        .await;
                     if n > 0 {
                         tracing::info!(removed = n, "expired job data and unused uploads deleted");
                     }
@@ -299,7 +348,11 @@ fn file_ids(spec: &JobSpec) -> Vec<String> {
 }
 
 fn error_fields(e: &anyhow::Error) -> Vec<(&'static str, String)> {
-    vec![("status", JobState::Error.as_str().into()), ("finished_at", now().to_string()), ("error", format!("{e:#}"))]
+    vec![
+        ("status", JobState::Error.as_str().into()),
+        ("finished_at", now().to_string()),
+        ("error", format!("{e:#}")),
+    ]
 }
 
 #[cfg(test)]
@@ -330,9 +383,16 @@ mod tests {
             }
         }));
         tokio::time::sleep(Duration::from_secs(60)).await;
-        assert_eq!(runs.load(Ordering::SeqCst), 4, "restarted after an error, a panic and an exit");
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            4,
+            "restarted after an error, a panic and an exit"
+        );
         tx.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), sup).await.expect("stops when asked").unwrap();
+        tokio::time::timeout(Duration::from_secs(1), sup)
+            .await
+            .expect("stops when asked")
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -356,11 +416,20 @@ mod tests {
         let (_tx, rx) = watch::channel(false);
         let v = retry("commit", &rx, 0, || {
             let n = calls.fetch_add(1, Ordering::SeqCst);
-            async move { if n < 3 { anyhow::bail!("connection reset") } else { Ok(n) } }
+            async move {
+                if n < 3 {
+                    anyhow::bail!("connection reset")
+                } else {
+                    Ok(n)
+                }
+            }
         })
         .await
         .unwrap();
-        assert_eq!(v, 3, "a transient failure doesn't lose the outcome or kill the slot");
+        assert_eq!(
+            v, 3,
+            "a transient failure doesn't lose the outcome or kill the slot"
+        );
     }
 
     #[tokio::test(start_paused = true)]

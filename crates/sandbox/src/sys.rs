@@ -12,7 +12,9 @@ pub const RESOLVE_BENEATH: u64 = 0x08;
 pub const RESOLVE_IN_ROOT: u64 = 0x10;
 
 pub fn errno() -> i32 {
-    io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
+    io::Error::last_os_error()
+        .raw_os_error()
+        .unwrap_or(libc::EIO)
 }
 
 /// "what: <strerror>" for the current errno.
@@ -79,11 +81,27 @@ struct OpenHow {
 }
 
 /// openat2(2): open `path` relative to `dirfd` with RESOLVE_* restrictions.
-pub fn openat2(dirfd: RawFd, path: &Path, flags: i32, mode: u32, resolve: u64) -> Result<OwnedFd, i32> {
+pub fn openat2(
+    dirfd: RawFd,
+    path: &Path,
+    flags: i32,
+    mode: u32,
+    resolve: u64,
+) -> Result<OwnedFd, i32> {
     let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| libc::EINVAL)?;
-    let how = OpenHow { flags: flags as u32 as u64, mode: mode as u64, resolve };
+    let how = OpenHow {
+        flags: flags as u32 as u64,
+        mode: mode as u64,
+        resolve,
+    };
     let r = unsafe {
-        libc::syscall(libc::SYS_openat2, dirfd, c.as_ptr(), &how as *const OpenHow, std::mem::size_of::<OpenHow>())
+        libc::syscall(
+            libc::SYS_openat2,
+            dirfd,
+            c.as_ptr(),
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>(),
+        )
     };
     if r < 0 {
         Err(errno())
@@ -95,14 +113,24 @@ pub fn openat2(dirfd: RawFd, path: &Path, flags: i32, mode: u32, resolve: u64) -
 /// Create a pipe whose both ends are close-on-exec.
 pub fn pipe() -> Result<(OwnedFd, OwnedFd), String> {
     let mut fds = [0; 2];
-    check(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, "pipe2")?;
+    check(
+        unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) },
+        "pipe2",
+    )?;
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
 pub fn socketpair() -> Result<(OwnedFd, OwnedFd), String> {
     let mut fds = [0; 2];
     check(
-        unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) },
+        unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                0,
+                fds.as_mut_ptr(),
+            )
+        },
         "socketpair",
     )?;
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
@@ -112,7 +140,10 @@ pub fn socketpair() -> Result<(OwnedFd, OwnedFd), String> {
 pub fn send_fd(sock: RawFd, fd: RawFd) -> bool {
     unsafe {
         let mut byte = [0u8; 1];
-        let mut iov = libc::iovec { iov_base: byte.as_mut_ptr() as *mut _, iov_len: 1 };
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr() as *mut _,
+            iov_len: 1,
+        };
         let mut cbuf = [0u64; 8];
         let mut msg: libc::msghdr = std::mem::zeroed();
         msg.msg_iov = &mut iov;
@@ -131,7 +162,10 @@ pub fn send_fd(sock: RawFd, fd: RawFd) -> bool {
 pub fn recv_fd(sock: RawFd) -> Option<OwnedFd> {
     unsafe {
         let mut byte = [0u8; 1];
-        let mut iov = libc::iovec { iov_base: byte.as_mut_ptr() as *mut _, iov_len: 1 };
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr() as *mut _,
+            iov_len: 1,
+        };
         let mut cbuf = [0u64; 8];
         let mut msg: libc::msghdr = std::mem::zeroed();
         msg.msg_iov = &mut iov;
@@ -145,7 +179,9 @@ pub fn recv_fd(sock: RawFd) -> Option<OwnedFd> {
         if c.is_null() || (*c).cmsg_type != libc::SCM_RIGHTS {
             return None;
         }
-        Some(OwnedFd::from_raw_fd(std::ptr::read_unaligned(libc::CMSG_DATA(c) as *const RawFd)))
+        Some(OwnedFd::from_raw_fd(std::ptr::read_unaligned(
+            libc::CMSG_DATA(c) as *const RawFd,
+        )))
     }
 }
 
@@ -176,7 +212,10 @@ mod tests {
         let got = recv_fd(b.as_raw_fd()).unwrap();
         assert!(write_all(got.as_raw_fd(), b"x"));
         let mut buf = [0u8; 1];
-        assert_eq!(unsafe { libc::read(r.as_raw_fd(), buf.as_mut_ptr() as *mut _, 1) }, 1);
+        assert_eq!(
+            unsafe { libc::read(r.as_raw_fd(), buf.as_mut_ptr() as *mut _, 1) },
+            1
+        );
         assert_eq!(&buf, b"x");
     }
 }

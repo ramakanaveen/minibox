@@ -88,11 +88,23 @@ impl Report {
             Some(e) => field_str(&mut o, "error", e),
             None => field_raw(&mut o, "error", "null"),
         }
-        field_raw(&mut o, "duration_ms", &self.duration.as_millis().to_string());
+        field_raw(
+            &mut o,
+            "duration_ms",
+            &self.duration.as_millis().to_string(),
+        );
         field_str(&mut o, "stdout", &String::from_utf8_lossy(&self.stdout));
         field_str(&mut o, "stderr", &String::from_utf8_lossy(&self.stderr));
-        field_raw(&mut o, "stdout_truncated", &self.stdout_truncated.to_string());
-        field_raw(&mut o, "stderr_truncated", &self.stderr_truncated.to_string());
+        field_raw(
+            &mut o,
+            "stdout_truncated",
+            &self.stdout_truncated.to_string(),
+        );
+        field_raw(
+            &mut o,
+            "stderr_truncated",
+            &self.stderr_truncated.to_string(),
+        );
         let l = &self.layers;
         field_raw(
             &mut o,
@@ -113,7 +125,11 @@ impl Report {
         }
         outs.push(']');
         field_raw(&mut o, "outputs", &outs);
-        field_raw(&mut o, "outputs_truncated", &self.outputs_truncated.to_string());
+        field_raw(
+            &mut o,
+            "outputs_truncated",
+            &self.outputs_truncated.to_string(),
+        );
         let mut den = String::from("[");
         for (i, d) in self.denials.iter().enumerate() {
             if i > 0 {
@@ -181,9 +197,15 @@ mod tests {
         let mut r = Report::setup_error("boom".into());
         r.status = Status::Exited(3);
         r.stdout = b"hi\n".to_vec();
-        r.outputs.push(OutputFile { path: "result.json".into(), size: 2 });
+        r.outputs.push(OutputFile {
+            path: "result.json".into(),
+            size: 2,
+        });
         let j = r.to_json();
-        assert!(j.starts_with("{\"status\":\"exited\",\"exit_code\":3,"), "{j}");
+        assert!(
+            j.starts_with("{\"status\":\"exited\",\"exit_code\":3,"),
+            "{j}"
+        );
         assert!(j.contains("\"stdout\":\"hi\\n\""));
         assert!(j.contains("\"outputs\":[{\"path\":\"result.json\",\"size\":2}]"));
         assert!(j.ends_with("\"denials\":[]}"));

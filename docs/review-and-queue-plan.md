@@ -23,7 +23,7 @@ Every finding below is fixed, with regression tests:
 
 Still open:
 - the standalone (no-Redis) queue design below, deferred;
-- repo-wide `cargo fmt`, planned as a separate commit.
+- ~~repo-wide `cargo fmt`~~: done in its own commit, and CI now enforces `cargo fmt --check` and `cargo clippy -D warnings`.
 
 ## Review findings in priority order
 

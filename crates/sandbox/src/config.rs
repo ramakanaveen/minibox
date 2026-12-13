@@ -206,7 +206,8 @@ pub fn valid_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
         && !s.starts_with('.')
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
 }
 
 #[cfg(test)]
@@ -217,7 +218,16 @@ mod tests {
     fn names() {
         assert!(valid_name("data.parquet"));
         assert!(valid_name("sales_2024-01.parquet"));
-        for bad in ["", ".", "..", ".hidden", "a/b", "a b", "x\0", &"a".repeat(65)] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "a/b",
+            "a b",
+            "x\0",
+            &"a".repeat(65),
+        ] {
             assert!(!valid_name(bad), "{bad:?} should be rejected");
         }
     }
@@ -229,16 +239,31 @@ mod tests {
         c.argv = vec!["true".into()];
         assert!(c.validate().is_ok());
 
-        c.inputs.push(Bind { source: Source::Path("/x".into()), name: "../x".into() });
+        c.inputs.push(Bind {
+            source: Source::Path("/x".into()),
+            name: "../x".into(),
+        });
         assert!(c.validate().is_err());
         c.inputs.clear();
 
-        c.inputs.push(Bind { source: Source::Beneath { root: "/s".into(), rel: "/etc".into() }, name: "a".into() });
+        c.inputs.push(Bind {
+            source: Source::Beneath {
+                root: "/s".into(),
+                rel: "/etc".into(),
+            },
+            name: "a".into(),
+        });
         assert!(c.validate().is_err());
         c.inputs.clear();
 
-        c.inputs.push(Bind { source: Source::Path("/x".into()), name: "a".into() });
-        c.inputs.push(Bind { source: Source::Path("/y".into()), name: "a".into() });
+        c.inputs.push(Bind {
+            source: Source::Path("/x".into()),
+            name: "a".into(),
+        });
+        c.inputs.push(Bind {
+            source: Source::Path("/y".into()),
+            name: "a".into(),
+        });
         assert!(c.validate().is_err(), "duplicate names");
         c.inputs.clear();
 

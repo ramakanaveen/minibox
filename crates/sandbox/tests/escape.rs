@@ -36,7 +36,12 @@ def attempt(label, f):
 "#;
 
 /// Layer configurations every goal test runs under.
-const VARIANTS: &[&[&str]] = &[&[], &["--disable", "landlock"], &["--disable", "seccomp"], &["--disable", "sentry"]];
+const VARIANTS: &[&[&str]] = &[
+    &[],
+    &["--disable", "landlock"],
+    &["--disable", "seccomp"],
+    &["--disable", "sentry"],
+];
 
 fn run_py(flags: &[&str], code: &str) -> Out {
     let script = format!("{PRELUDE}\n{code}");
@@ -47,7 +52,11 @@ fn run_py(flags: &[&str], code: &str) -> Out {
 
 /// Every attempt must be blocked, and there must be exactly `n` of them.
 fn assert_blocked(o: &Out, n: usize, ctx: &str) {
-    let blocked = o.stdout.lines().filter(|l| l.starts_with("BLOCKED")).count();
+    let blocked = o
+        .stdout
+        .lines()
+        .filter(|l| l.starts_with("BLOCKED"))
+        .count();
     assert!(
         !o.stdout.contains("ESCAPED") && blocked == n,
         "[{ctx}] expected {n} blocked attempts\nexit {}\nstdout:\n{}\nstderr:\n{}",
@@ -114,7 +123,11 @@ fn no_network_at_all() {
     let any = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     let any_port = any.local_addr().unwrap().port();
     let name = format!("minibox-test-{}", std::process::id());
-    let addr = <std::os::unix::net::SocketAddr as std::os::linux::net::SocketAddrExt>::from_abstract_name(&name).unwrap();
+    let addr =
+        <std::os::unix::net::SocketAddr as std::os::linux::net::SocketAddrExt>::from_abstract_name(
+            &name,
+        )
+        .unwrap();
     let _abs = std::os::unix::net::UnixListener::bind_addr(&addr).unwrap();
     let code = format!(
         r#"
@@ -143,7 +156,10 @@ attempt("ptrace-attach", lambda: lc(libc.ptrace, 16, {pid}, 0, 0))
 "#
     );
     goal(&["--proc"], &code, 4);
-    assert!(victim.try_wait().unwrap().is_none(), "host process must survive");
+    assert!(
+        victim.try_wait().unwrap().is_none(),
+        "host process must survive"
+    );
     victim.kill().ok();
     victim.wait().ok();
 }
@@ -153,9 +169,23 @@ fn proc_shows_only_the_sandbox() {
     for v in VARIANTS {
         let mut flags = v.to_vec();
         flags.push("--proc");
-        let o = run_py(&flags, "print(sorted(int(p) for p in os.listdir('/proc') if p.isdigit()))");
-        let pids: Vec<i64> = o.stdout.trim().trim_matches(['[', ']']).split(", ").filter_map(|s| s.parse().ok()).collect();
-        assert!(!pids.is_empty() && pids.len() <= 3 && pids[0] == 1, "{v:?}: {}{}", o.stdout, o.stderr);
+        let o = run_py(
+            &flags,
+            "print(sorted(int(p) for p in os.listdir('/proc') if p.isdigit()))",
+        );
+        let pids: Vec<i64> = o
+            .stdout
+            .trim()
+            .trim_matches(['[', ']'])
+            .split(", ")
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        assert!(
+            !pids.is_empty() && pids.len() <= 3 && pids[0] == 1,
+            "{v:?}: {}{}",
+            o.stdout,
+            o.stderr
+        );
     }
 }
 
@@ -191,7 +221,10 @@ attempt("proc-write", lambda: open("/proc/self/oom_score_adj", "w").write("-1000
 
 #[test]
 fn runs_unprivileged_with_no_capabilities() {
-    let o = run_py(&["--proc"], "print(os.getuid(), open('/proc/self/status').read().split('CapEff:')[1].split()[0])");
+    let o = run_py(
+        &["--proc"],
+        "print(os.getuid(), open('/proc/self/status').read().split('CapEff:')[1].split()[0])",
+    );
     assert_eq!(o.stdout.trim(), "1000 0000000000000000", "{}", o.stderr);
 }
 
@@ -203,8 +236,16 @@ fn environment_is_not_inherited() {
         &[("SECRET_TOKEN", "hunter2")],
     );
     assert_eq!(o.code, 0, "{}", o.stderr);
-    let leaked: Vec<&str> = o.stdout.lines().filter(|l| l.contains("hunter2") && !l.contains("secret-arg")).collect();
-    assert!(leaked.is_empty() && !o.stdout.contains("SECRET_TOKEN"), "secret leaked:\n{}", o.stdout);
+    let leaked: Vec<&str> = o
+        .stdout
+        .lines()
+        .filter(|l| l.contains("hunter2") && !l.contains("secret-arg"))
+        .collect();
+    assert!(
+        leaked.is_empty() && !o.stdout.contains("SECRET_TOKEN"),
+        "secret leaked:\n{}",
+        o.stdout
+    );
 }
 
 // ---- share roots (NAS inputs) -------------------------------------------------------
@@ -214,15 +255,36 @@ fn share_paths_cannot_escape_their_root() {
     let t = TempDir::new("share");
     t.file("secret/key", "TOP SECRET");
     t.file("share/ok.parquet", "PAR1");
-    std::os::unix::fs::symlink(t.path().join("secret/key"), t.path().join("share/abs-link")).unwrap();
+    std::os::unix::fs::symlink(t.path().join("secret/key"), t.path().join("share/abs-link"))
+        .unwrap();
     std::os::unix::fs::symlink("../secret/key", t.path().join("share/rel-link")).unwrap();
     let root = format!("{}/share", t.s());
     for bad in ["../secret/key", "abs-link", "rel-link", "/etc/passwd"] {
-        let o = minibox(&["--share-root", &root, "--share", &format!("x={bad}"), "--", "cat", "/input/x"]);
-        assert_eq!(o.code, 125, "{bad} should be refused: {}{}", o.stdout, o.stderr);
+        let o = minibox(&[
+            "--share-root",
+            &root,
+            "--share",
+            &format!("x={bad}"),
+            "--",
+            "cat",
+            "/input/x",
+        ]);
+        assert_eq!(
+            o.code, 125,
+            "{bad} should be refused: {}{}",
+            o.stdout, o.stderr
+        );
         assert!(!o.stdout.contains("SECRET"));
     }
-    let o = minibox(&["--share-root", &root, "--share", "ok.parquet", "--", "cat", "/input/ok.parquet"]);
+    let o = minibox(&[
+        "--share-root",
+        &root,
+        "--share",
+        "ok.parquet",
+        "--",
+        "cat",
+        "/input/ok.parquet",
+    ]);
     assert_eq!((o.code, o.stdout.as_str()), (0, "PAR1"), "{}", o.stderr);
 }
 
@@ -230,7 +292,17 @@ fn share_paths_cannot_escape_their_root() {
 
 #[test]
 fn fork_bomb_is_contained() {
-    let o = minibox(&["--nproc", "64", "--timeout", "5", "--json", "--", "sh", "-c", "f(){ f | f & }; f; sleep 10"]);
+    let o = minibox(&[
+        "--nproc",
+        "64",
+        "--timeout",
+        "5",
+        "--json",
+        "--",
+        "sh",
+        "-c",
+        "f(){ f | f & }; f; sleep 10",
+    ]);
     let r = o.report();
     assert!(r["status"] == "timeout" || r["status"] == "exited", "{r}");
     // The host can still create processes.
@@ -239,17 +311,38 @@ fn fork_bomb_is_contained() {
 
 #[test]
 fn memory_limit() {
-    let o = minibox(&["--mem-mb", "300", "--", "python3", "-c", "x = bytearray(1 << 30)"]);
+    let o = minibox(&[
+        "--mem-mb",
+        "300",
+        "--",
+        "python3",
+        "-c",
+        "x = bytearray(1 << 30)",
+    ]);
     assert_ne!(o.code, 0);
     assert!(o.stderr.contains("MemoryError"), "{}", o.stderr);
 }
 
 #[test]
 fn scratch_space_is_capped() {
-    let o = minibox(&["--work-mb", "8", "--", "python3", "-c", "open('/work/big','wb').write(b'x' * (20 << 20))"]);
+    let o = minibox(&[
+        "--work-mb",
+        "8",
+        "--",
+        "python3",
+        "-c",
+        "open('/work/big','wb').write(b'x' * (20 << 20))",
+    ]);
     assert_ne!(o.code, 0);
     assert!(o.stderr.contains("No space left"), "{}", o.stderr);
-    let o = minibox(&["--fsize-mb", "1", "--", "python3", "-c", "open('/tmp/big','wb').write(b'x' * (2 << 20))"]);
+    let o = minibox(&[
+        "--fsize-mb",
+        "1",
+        "--",
+        "python3",
+        "-c",
+        "open('/tmp/big','wb').write(b'x' * (2 << 20))",
+    ]);
     assert_ne!(o.code, 0);
     assert!(o.stderr.contains("File too large"), "{}", o.stderr);
 }
@@ -257,11 +350,26 @@ fn scratch_space_is_capped() {
 #[test]
 fn timeout_kills_the_whole_tree() {
     let start = std::time::Instant::now();
-    let o = minibox(&["--timeout", "1", "--json", "--", "sh", "-c", "sleep 7771 & sleep 7772"]);
+    let o = minibox(&[
+        "--timeout",
+        "1",
+        "--json",
+        "--",
+        "sh",
+        "-c",
+        "sleep 7771 & sleep 7772",
+    ]);
     assert_eq!(o.report()["status"], "timeout");
-    assert_eq!(o.code, 0, "--json exits 0 when the report was printed? got {}", o.code);
+    assert_eq!(
+        o.code, 0,
+        "--json exits 0 when the report was printed? got {}",
+        o.code
+    );
     assert!(start.elapsed().as_secs() < 5);
-    assert!(wait_gone("sleep 7771") && wait_gone("sleep 7772"), "processes survived the timeout");
+    assert!(
+        wait_gone("sleep 7771") && wait_gone("sleep 7772"),
+        "processes survived the timeout"
+    );
 }
 
 #[test]
@@ -273,7 +381,10 @@ fn background_processes_die_with_the_job() {
 
 #[test]
 fn killing_the_supervisor_kills_the_sandbox() {
-    let mut sup = Command::new(env!("CARGO_BIN_EXE_minibox")).args(["--", "sh", "-c", "sleep 7774"]).spawn().unwrap();
+    let mut sup = Command::new(env!("CARGO_BIN_EXE_minibox"))
+        .args(["--", "sh", "-c", "sleep 7774"])
+        .spawn()
+        .unwrap();
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert!(host_proc_running("sleep 7774"), "job should be running");
     sup.kill().unwrap();
@@ -283,7 +394,15 @@ fn killing_the_supervisor_kills_the_sandbox() {
 
 #[test]
 fn output_is_capped() {
-    let o = minibox(&["--output-cap", "1000", "--json", "--", "python3", "-c", "print('x' * 100000)"]);
+    let o = minibox(&[
+        "--output-cap",
+        "1000",
+        "--json",
+        "--",
+        "python3",
+        "-c",
+        "print('x' * 100000)",
+    ]);
     let r = o.report();
     assert_eq!(r["stdout"].as_str().unwrap().len(), 1000);
     assert_eq!(r["stdout_truncated"], true);
@@ -301,10 +420,25 @@ echo hidden > locked && chmod 000 locked
 mkdir -p a/b && echo deep > a/b/c.txt
 for i in $(seq 1 30); do echo $i > f$i; done
 "#;
-    let o = minibox(&["--out", &out, "--out-max-files", "10", "--json", "--", "sh", "-c", script]);
+    let o = minibox(&[
+        "--out",
+        &out,
+        "--out-max-files",
+        "10",
+        "--json",
+        "--",
+        "sh",
+        "-c",
+        script,
+    ]);
     let r = o.report();
     assert_eq!(r["status"], "exited", "{r}");
-    let files: Vec<&str> = r["outputs"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+    let files: Vec<&str> = r["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
     assert_eq!(files.len(), 10, "{files:?}");
     assert_eq!(r["outputs_truncated"], true);
     assert!(files.contains(&"a/b/c.txt"));

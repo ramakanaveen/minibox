@@ -17,6 +17,13 @@ deploy/e2e.sh                   # the docker compose deployment, end to end
 
 On a Linux host with user namespaces and Landlock you can also run `cargo test` directly, with a local `redis-server` and `REDIS_URL` set.
 
+Formatting and lints (CI fails on either):
+
+```bash
+dev/shell.sh -c 'cargo fmt --all'                                        # format
+dev/shell.sh -c 'cargo clippy --release --all-targets -- -D warnings'    # lint
+```
+
 ## Ground rules
 
 1. **Every change comes with tests.** A bug fix gets a test that fails without the fix. A sandbox change that could affect containment also gets an escape test (below).
@@ -106,6 +113,7 @@ Rebuild the images (`dev/test.sh` does this) and run the functional tests. Large
 ## Commit and pull request checklist
 
 - [ ] `dev/test.sh` passes.
+- [ ] `cargo fmt --all -- --check` and `cargo clippy --release --all-targets -- -D warnings` are clean.
 - [ ] New behaviour has tests; containment changes have escape tests across all variants.
 - [ ] `deploy/worker-seccomp.json` regenerated if the allow-list changed.
 - [ ] README / `docs/` / `CLAUDE.md` updated.

@@ -72,8 +72,15 @@ fn exec_candidates(cfg: &Config) -> Vec<CString> {
     if prog.contains('/') {
         return vec![cstr(prog)];
     }
-    let path = cfg.env.iter().find(|(k, _)| k == "PATH").map_or(crate::config::DEFAULT_PATH, |(_, v)| v.as_str());
-    path.split(':').filter(|d| d.starts_with('/')).map(|d| cstr(&format!("{d}/{prog}"))).collect()
+    let path = cfg
+        .env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map_or(crate::config::DEFAULT_PATH, |(_, v)| v.as_str());
+    path.split(':')
+        .filter(|d| d.starts_with('/'))
+        .map(|d| cstr(&format!("{d}/{prog}")))
+        .collect()
 }
 
 fn run_inner(cfg: &Config) -> Result<Report, String> {
@@ -81,7 +88,10 @@ fn run_inner(cfg: &Config) -> Result<Report, String> {
     if cfg.landlock && landlock::abi() < 1 {
         return Err("Landlock is not available in this kernel; disable the layer explicitly to run without it".into());
     }
-    let filter_opts = Options { notify_opens: cfg.sentry, learn: cfg.learn };
+    let filter_opts = Options {
+        notify_opens: cfg.sentry,
+        learn: cfg.learn,
+    };
     let filter = cfg.seccomp.then(|| filter::build(&filter_opts));
 
     let (out_r, out_w) = sys::pipe()?;
@@ -98,20 +108,32 @@ fn run_inner(cfg: &Config) -> Result<Report, String> {
         candidates: exec_candidates(cfg),
         stat_ranges: stat_ranges(),
         argv: cfg.argv.iter().map(|a| cstr(a)).collect(),
-        envp: cfg.env.iter().map(|(k, v)| cstr(&format!("{k}={v}"))).collect(),
+        envp: cfg
+            .env
+            .iter()
+            .map(|(k, v)| cstr(&format!("{k}={v}")))
+            .collect(),
         out_w: out_w.as_raw_fd(),
         err_w: err_w.as_raw_fd(),
         status_w: status_w.as_raw_fd(),
         go_r: go_r.as_raw_fd(),
         release_r: release_r.as_raw_fd(),
         sock: sock_child.as_raw_fd(),
-        parent_fds: vec![out_r.as_raw_fd(), err_r.as_raw_fd(), status_r.as_raw_fd(), go_w.as_raw_fd(), release_w.as_raw_fd(), sock_sup.as_raw_fd()],
+        parent_fds: vec![
+            out_r.as_raw_fd(),
+            err_r.as_raw_fd(),
+            status_r.as_raw_fd(),
+            go_w.as_raw_fd(),
+            release_w.as_raw_fd(),
+            sock_sup.as_raw_fd(),
+        ],
     };
 
     let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
     // Fork straight into the new namespaces. The raw syscall behaves like
     // fork() (copy-on-write, same stack) and the caller is single-threaded.
-    let pid = unsafe { libc::syscall(libc::SYS_clone, CLONE_FLAGS, 0usize, 0usize, 0usize, 0usize) };
+    let pid =
+        unsafe { libc::syscall(libc::SYS_clone, CLONE_FLAGS, 0usize, 0usize, 0usize, 0usize) };
     if pid < 0 {
         let e = std::io::Error::last_os_error();
         return Err(format!(
@@ -129,8 +151,18 @@ fn run_inner(cfg: &Config) -> Result<Report, String> {
     // Map the job's uid/gid to ours (root callers map to nobody instead).
     let (ouid, ogid) = if uid == 0 { (65534, 65534) } else { (uid, gid) };
     let maps = std::fs::write(format!("/proc/{pid}/setgroups"), "deny")
-        .and_then(|_| std::fs::write(format!("/proc/{pid}/uid_map"), format!("{SANDBOX_UID} {ouid} 1")))
-        .and_then(|_| std::fs::write(format!("/proc/{pid}/gid_map"), format!("{SANDBOX_UID} {ogid} 1")));
+        .and_then(|_| {
+            std::fs::write(
+                format!("/proc/{pid}/uid_map"),
+                format!("{SANDBOX_UID} {ouid} 1"),
+            )
+        })
+        .and_then(|_| {
+            std::fs::write(
+                format!("/proc/{pid}/gid_map"),
+                format!("{SANDBOX_UID} {ogid} 1"),
+            )
+        });
     // Under memory pressure, the kernel should kill the job before anything else.
     let _ = std::fs::write(format!("/proc/{pid}/oom_score_adj"), "1000");
     if let Err(e) = maps {
@@ -156,7 +188,11 @@ fn run_inner(cfg: &Config) -> Result<Report, String> {
         layers,
         outputs: Vec::new(),
         outputs_truncated: false,
-        denials: sup.sentry.as_mut().map(|s| std::mem::take(&mut s.denials)).unwrap_or_default(),
+        denials: sup
+            .sentry
+            .as_mut()
+            .map(|s| std::mem::take(&mut s.denials))
+            .unwrap_or_default(),
     };
     report.status = if sup.timed_out {
         Status::Timeout
@@ -171,7 +207,12 @@ fn run_inner(cfg: &Config) -> Result<Report, String> {
     // Copy /work out while init still holds the namespace open (every other
     // process in it is already dead, so nothing can change underneath us).
     if let (Some(dir), Status::Exited(_) | Status::Signaled(_)) = (&cfg.out_dir, &report.status) {
-        match sup.work.as_ref().ok_or_else(|| "sandbox did not hand over /work".to_string()).and_then(|w| copy_out(w, dir, cfg)) {
+        match sup
+            .work
+            .as_ref()
+            .ok_or_else(|| "sandbox did not hand over /work".to_string())
+            .and_then(|w| copy_out(w, dir, cfg))
+        {
             Ok((files, truncated)) => {
                 report.outputs = files;
                 report.outputs_truncated = truncated;
@@ -207,7 +248,12 @@ struct Capture {
 impl Capture {
     fn new(fd: OwnedFd, cap: usize) -> Capture {
         sys::set_nonblocking(fd.as_raw_fd());
-        Capture { fd: Some(fd), buf: Vec::new(), cap, truncated: false }
+        Capture {
+            fd: Some(fd),
+            buf: Vec::new(),
+            cap,
+            truncated: false,
+        }
     }
 
     /// Read what's available; returns false on EOF.
@@ -215,7 +261,8 @@ impl Capture {
         let Some(fd) = &self.fd else { return };
         let mut chunk = [0u8; 65536];
         loop {
-            let n = unsafe { libc::read(fd.as_raw_fd(), chunk.as_mut_ptr() as *mut _, chunk.len()) };
+            let n =
+                unsafe { libc::read(fd.as_raw_fd(), chunk.as_mut_ptr() as *mut _, chunk.len()) };
             if n > 0 {
                 let n = n as usize;
                 let room = self.cap.saturating_sub(self.buf.len());
@@ -254,7 +301,15 @@ struct Supervisor<'a> {
 }
 
 impl<'a> Supervisor<'a> {
-    fn new(cfg: &'a Config, pid: libc::pid_t, start: Instant, out: OwnedFd, err: OwnedFd, status: OwnedFd, sock: OwnedFd) -> Self {
+    fn new(
+        cfg: &'a Config,
+        pid: libc::pid_t,
+        start: Instant,
+        out: OwnedFd,
+        err: OwnedFd,
+        status: OwnedFd,
+        sock: OwnedFd,
+    ) -> Self {
         let cap = cfg.limits.output_cap;
         Supervisor {
             cfg,
@@ -291,8 +346,15 @@ impl<'a> Supervisor<'a> {
                 },
                 "X" => {
                     let mut f = rest.split(' ');
-                    let (kind, val) = (f.next().unwrap_or(""), f.next().and_then(|v| v.parse().ok()).unwrap_or(-1));
-                    self.exit = Some(if kind == "s" { Status::Signaled(val) } else { Status::Exited(val) });
+                    let (kind, val) = (
+                        f.next().unwrap_or(""),
+                        f.next().and_then(|v| v.parse().ok()).unwrap_or(-1),
+                    );
+                    self.exit = Some(if kind == "s" {
+                        Status::Signaled(val)
+                    } else {
+                        Status::Exited(val)
+                    });
                 }
                 _ => {}
             }
@@ -328,7 +390,11 @@ impl<'a> Supervisor<'a> {
             let mut slots = [None; 5];
             let mut add = |fd: RawFd, which: usize, pfds: &mut Vec<libc::pollfd>| {
                 slots[pfds.len()] = Some(which);
-                pfds.push(libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+                pfds.push(libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
             };
             if let Some(fd) = &self.out.fd {
                 add(fd.as_raw_fd(), 0, &mut pfds);
@@ -345,7 +411,11 @@ impl<'a> Supervisor<'a> {
             if let (Some(s), false) = (&self.sentry, self.sentry_hup) {
                 add(s.fd(), 4, &mut pfds);
             }
-            let wait = self.deadline.saturating_duration_since(Instant::now()).as_millis().clamp(1, 200) as i32;
+            let wait = self
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .clamp(1, 200) as i32;
             let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as _, wait) };
             if n <= 0 {
                 continue;
@@ -365,7 +435,8 @@ impl<'a> Supervisor<'a> {
                         match got {
                             Some(fd) if self.work.is_none() => self.work = Some(fd),
                             Some(fd) => {
-                                self.sentry = Some(Sentry::new(fd, self.cfg.verbose, self.cfg.learn));
+                                self.sentry =
+                                    Some(Sentry::new(fd, self.cfg.verbose, self.cfg.learn));
                                 self.sock = None;
                             }
                             None => self.sock = None, // EOF: no listener coming
@@ -429,7 +500,12 @@ fn init_main(c: &Child) -> ! {
     status(st, &format!("L proc={}", proc_ok as u8));
     // Give the supervisor a handle on /work for copy-out, so it never has to
     // reach into the sandbox through /proc.
-    let work = unsafe { libc::open(cstr("/work").as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    let work = unsafe {
+        libc::open(
+            cstr("/work").as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
     if work < 0 || !sys::send_fd(c.sock, work) {
         fail(st, 125, &sys::last_err("passing /work to the supervisor"));
     }
@@ -503,7 +579,10 @@ fn stat_ranges() -> [(usize, usize); 2] {
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
     let after_comm = stat.rsplit_once(") ").map_or("", |(_, r)| r);
     // after_comm starts at field 3 (state)
-    let f: Vec<usize> = after_comm.split_whitespace().map(|x| x.parse().unwrap_or(0)).collect();
+    let f: Vec<usize> = after_comm
+        .split_whitespace()
+        .map(|x| x.parse().unwrap_or(0))
+        .collect();
     let get = |n: usize| f.get(n - 3).copied().unwrap_or(0);
     [(get(48), get(49)), (get(50), get(51))]
 }
@@ -515,7 +594,11 @@ fn job_main(c: &Child) -> ! {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
         libc::close(c.release_r);
         let devnull = libc::open(cstr("/dev/null").as_ptr(), libc::O_RDONLY);
-        if devnull < 0 || libc::dup2(devnull, 0) < 0 || libc::dup2(c.out_w, 1) < 0 || libc::dup2(c.err_w, 2) < 0 {
+        if devnull < 0
+            || libc::dup2(devnull, 0) < 0
+            || libc::dup2(c.out_w, 1) < 0
+            || libc::dup2(c.err_w, 2) < 0
+        {
             fail(st, 126, &sys::last_err("setting up stdio"));
         }
         libc::setsid();
@@ -583,13 +666,40 @@ struct CopyState<'a> {
     truncated: bool,
 }
 
-fn copy_out(work: &OwnedFd, out_dir: &Path, cfg: &Config) -> Result<(Vec<OutputFile>, bool), String> {
-    let work = sys::openat2(work.as_raw_fd(), Path::new("."), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC, 0, 0)
-        .map_err(|e| format!("open /work: {}", std::io::Error::from_raw_os_error(e)))?;
+fn copy_out(
+    work: &OwnedFd,
+    out_dir: &Path,
+    cfg: &Config,
+) -> Result<(Vec<OutputFile>, bool), String> {
+    let work = sys::openat2(
+        work.as_raw_fd(),
+        Path::new("."),
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        0,
+        0,
+    )
+    .map_err(|e| format!("open /work: {}", std::io::Error::from_raw_os_error(e)))?;
     std::fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
-    let out = sys::openat2(libc::AT_FDCWD, out_dir, libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC, 0, 0)
-        .map_err(|e| format!("{}: {}", out_dir.display(), std::io::Error::from_raw_os_error(e)))?;
-    let mut s = CopyState { cfg, files: Vec::new(), bytes: 0, truncated: false };
+    let out = sys::openat2(
+        libc::AT_FDCWD,
+        out_dir,
+        libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        0,
+        0,
+    )
+    .map_err(|e| {
+        format!(
+            "{}: {}",
+            out_dir.display(),
+            std::io::Error::from_raw_os_error(e)
+        )
+    })?;
+    let mut s = CopyState {
+        cfg,
+        files: Vec::new(),
+        bytes: 0,
+        truncated: false,
+    };
     copy_dir(&work, &out, "", 0, &mut s)?;
     Ok((s.files, s.truncated))
 }
@@ -622,7 +732,13 @@ fn list_dir(dir: &OwnedFd) -> Vec<CString> {
     names
 }
 
-fn copy_dir(src: &OwnedFd, dst: &OwnedFd, prefix: &str, depth: usize, s: &mut CopyState) -> Result<(), String> {
+fn copy_dir(
+    src: &OwnedFd,
+    dst: &OwnedFd,
+    prefix: &str,
+    depth: usize,
+    s: &mut CopyState,
+) -> Result<(), String> {
     use std::os::fd::FromRawFd;
     for name in list_dir(src) {
         // Skip names a client could misread (non-UTF-8, control characters).
@@ -630,16 +746,36 @@ fn copy_dir(src: &OwnedFd, dst: &OwnedFd, prefix: &str, depth: usize, s: &mut Co
         if text.chars().any(|c| c.is_control()) {
             continue;
         }
-        let rel = if prefix.is_empty() { text.to_string() } else { format!("{prefix}/{text}") };
+        let rel = if prefix.is_empty() {
+            text.to_string()
+        } else {
+            format!("{prefix}/{text}")
+        };
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstatat(src.as_raw_fd(), name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        if unsafe {
+            libc::fstatat(
+                src.as_raw_fd(),
+                name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
             continue;
         }
         match st.st_mode & libc::S_IFMT {
             libc::S_IFDIR if depth < 8 => unsafe {
                 libc::mkdirat(dst.as_raw_fd(), name.as_ptr(), 0o755);
-                let sd = libc::openat(src.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
-                let dd = libc::openat(dst.as_raw_fd(), name.as_ptr(), libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+                let sd = libc::openat(
+                    src.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                );
+                let dd = libc::openat(
+                    dst.as_raw_fd(),
+                    name.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                );
                 if sd >= 0 && dd >= 0 {
                     let (sd, dd) = (OwnedFd::from_raw_fd(sd), OwnedFd::from_raw_fd(dd));
                     copy_dir(&sd, &dd, &rel, depth + 1, s)?;
@@ -654,7 +790,9 @@ fn copy_dir(src: &OwnedFd, dst: &OwnedFd, prefix: &str, depth: usize, s: &mut Co
             },
             libc::S_IFREG => {
                 let size = st.st_size as u64;
-                if s.files.len() >= s.cfg.limits.out_max_files || s.bytes + size > s.cfg.limits.out_max_bytes {
+                if s.files.len() >= s.cfg.limits.out_max_files
+                    || s.bytes + size > s.cfg.limits.out_max_bytes
+                {
                     s.truncated = true;
                     continue;
                 }
@@ -672,20 +810,32 @@ fn copy_dir(src: &OwnedFd, dst: &OwnedFd, prefix: &str, depth: usize, s: &mut Co
 fn copy_file(src: &OwnedFd, dst: &OwnedFd, name: &CString, size: u64) -> Result<bool, String> {
     use std::io::{Read, Write};
     use std::os::fd::FromRawFd;
-    let sfd = unsafe { libc::openat(src.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    let sfd = unsafe {
+        libc::openat(
+            src.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
     if sfd < 0 {
         return Ok(false); // e.g. the job chmod'ed it to 000
     }
     let mut from = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(sfd) });
     let dfd = unsafe {
-        libc::openat(dst.as_raw_fd(), name.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o644)
+        libc::openat(
+            dst.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o644,
+        )
     };
     if dfd < 0 {
         return Err(sys::last_err(format!("create {}", name.to_string_lossy())));
     }
     let mut to = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(dfd) });
     let mut limited = (&mut from).take(size);
-    std::io::copy(&mut limited, &mut to).map_err(|e| format!("copy {}: {e}", name.to_string_lossy()))?;
+    std::io::copy(&mut limited, &mut to)
+        .map_err(|e| format!("copy {}: {e}", name.to_string_lossy()))?;
     to.flush().ok();
     Ok(true)
 }

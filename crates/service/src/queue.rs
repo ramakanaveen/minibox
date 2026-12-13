@@ -42,7 +42,10 @@ pub struct Queue {
 }
 
 pub fn now() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Statuses after which a job never runs again. Keep in sync with JobState::is_terminal.
@@ -137,15 +140,26 @@ pub enum Complete {
 impl Queue {
     pub async fn connect(url: &str, prefix: &str, ttl_s: u64) -> Result<Queue> {
         let client = redis::Client::open(url).with_context(|| format!("bad REDIS_URL {url}"))?;
-        let conn = client.get_multiplexed_async_connection().await.context("connecting to Redis")?;
-        Ok(Queue { client, conn, prefix: prefix.to_string(), ttl_s })
+        let conn = client
+            .get_multiplexed_async_connection()
+            .await
+            .context("connecting to Redis")?;
+        Ok(Queue {
+            client,
+            conn,
+            prefix: prefix.to_string(),
+            ttl_s,
+        })
     }
 
     /// A connection of its own for blocking commands (BLMOVE would stall the
     /// shared multiplexed connection), with no response timeout.
     pub async fn blocking_conn(&self) -> Result<MultiplexedConnection> {
         let cfg = AsyncConnectionConfig::new().set_response_timeout(None);
-        Ok(self.client.get_multiplexed_async_connection_with_config(&cfg).await?)
+        Ok(self
+            .client
+            .get_multiplexed_async_connection_with_config(&cfg)
+            .await?)
     }
 
     fn k(&self, rest: &str) -> String {
@@ -176,7 +190,10 @@ impl Queue {
 
     pub async fn depth(&self) -> Result<usize> {
         let mut c = self.conn.clone();
-        Ok(redis::cmd("LLEN").arg(self.pending_key()).query_async(&mut c).await?)
+        Ok(redis::cmd("LLEN")
+            .arg(self.pending_key())
+            .query_async(&mut c)
+            .await?)
     }
 
     /// Queue a job unless `max_queue` jobs are already waiting. Returns false when full.
@@ -197,7 +214,10 @@ impl Queue {
 
     pub async fn get(&self, id: &str) -> Result<Option<HashMap<String, String>>> {
         let mut c = self.conn.clone();
-        let h: HashMap<String, String> = redis::cmd("HGETALL").arg(self.job_key(id)).query_async(&mut c).await?;
+        let h: HashMap<String, String> = redis::cmd("HGETALL")
+            .arg(self.job_key(id))
+            .query_async(&mut c)
+            .await?;
         Ok((!h.is_empty()).then_some(h))
     }
 
@@ -214,7 +234,12 @@ impl Queue {
     }
 
     /// Wait up to `wait` for a job and move it to this worker's list.
-    pub async fn claim(&self, conn: &mut MultiplexedConnection, worker: &str, wait: Duration) -> Result<Option<String>> {
+    pub async fn claim(
+        &self,
+        conn: &mut MultiplexedConnection,
+        worker: &str,
+        wait: Duration,
+    ) -> Result<Option<String>> {
         Ok(redis::cmd("BLMOVE")
             .arg(self.pending_key())
             .arg(self.processing_key(worker))
@@ -247,11 +272,20 @@ impl Queue {
 
     /// Commit attempt `token`'s outcome and remove the job from the worker's
     /// list, atomically. Also records `run` = token, the attempt whose files are the result.
-    pub async fn complete(&self, id: &str, worker: &str, token: &str, fields: &[(&str, String)]) -> Result<Complete> {
+    pub async fn complete(
+        &self,
+        id: &str,
+        worker: &str,
+        token: &str,
+        fields: &[(&str, String)],
+    ) -> Result<Complete> {
         let mut c = self.conn.clone();
         let script = Self::script(COMPLETE);
         let mut inv = script.key(self.job_key(id));
-        inv.key(self.processing_key(worker)).arg(id).arg(token).arg(self.ttl_s);
+        inv.key(self.processing_key(worker))
+            .arg(id)
+            .arg(token)
+            .arg(self.ttl_s);
         for (k, v) in fields {
             inv.arg(*k).arg(v);
         }
@@ -285,7 +319,10 @@ impl Queue {
     /// fail them after `max_attempts`. Returns the re-queued ids.
     pub async fn reap(&self, max_attempts: i64) -> Result<Vec<String>> {
         let mut c = self.conn.clone();
-        let workers: Vec<String> = redis::cmd("SMEMBERS").arg(self.k("workers")).query_async(&mut c).await?;
+        let workers: Vec<String> = redis::cmd("SMEMBERS")
+            .arg(self.k("workers"))
+            .query_async(&mut c)
+            .await?;
         let mut requeued = Vec::new();
         for w in workers {
             let ids: Vec<String> = Self::script(REAP)
@@ -308,8 +345,14 @@ impl Queue {
     /// Simple distributed lock for periodic chores (reaper, sweep).
     pub async fn try_lock(&self, name: &str, ttl: Duration) -> Result<bool> {
         let mut c = self.conn.clone();
-        let r: Option<String> =
-            redis::cmd("SET").arg(self.k(&format!("lock:{name}"))).arg(1).arg("NX").arg("EX").arg(ttl.as_secs().max(1)).query_async(&mut c).await?;
+        let r: Option<String> = redis::cmd("SET")
+            .arg(self.k(&format!("lock:{name}")))
+            .arg(1)
+            .arg("NX")
+            .arg("EX")
+            .arg(ttl.as_secs().max(1))
+            .query_async(&mut c)
+            .await?;
         Ok(r.is_some())
     }
 }

@@ -87,7 +87,14 @@ pub struct Sentry {
 
 impl Sentry {
     pub fn new(listener: OwnedFd, verbose: bool, learn: bool) -> Sentry {
-        Sentry { listener, verbose, learn, learned: HashSet::new(), writable_devs: None, denials: Vec::new() }
+        Sentry {
+            listener,
+            verbose,
+            learn,
+            learned: HashSet::new(),
+            writable_devs: None,
+            denials: Vec::new(),
+        }
     }
 
     pub fn fd(&self) -> RawFd {
@@ -101,7 +108,10 @@ impl Sentry {
             return; // EINTR, or the process died meanwhile
         }
         let outcome = self.dispatch(&n);
-        let mut resp = NotifResp { id: n.id, ..Default::default() };
+        let mut resp = NotifResp {
+            id: n.id,
+            ..Default::default()
+        };
         match outcome {
             Outcome::Errno(e) => resp.error = -e,
             Outcome::Continue => resp.flags = USER_NOTIF_FLAG_CONTINUE,
@@ -113,7 +123,10 @@ impl Sentry {
                     newfd: 0,
                     newfd_flags: if cloexec { libc::O_CLOEXEC as u32 } else { 0 },
                 };
-                if unsafe { libc::ioctl(self.fd(), IOCTL_NOTIF_ADDFD as _, &add as *const NotifAddfd) } >= 0 {
+                if unsafe {
+                    libc::ioctl(self.fd(), IOCTL_NOTIF_ADDFD as _, &add as *const NotifAddfd)
+                } >= 0
+                {
                     return;
                 }
                 resp.error = -errno();
@@ -131,10 +144,15 @@ impl Sentry {
             #[cfg(target_arch = "x86_64")]
             x if x == SYS_open => self.sys_open(n, AT_FDCWD, a[0], a[1] as i32, a[2] as u32),
             #[cfg(target_arch = "x86_64")]
-            x if x == SYS_creat => self.sys_open(n, AT_FDCWD, a[0], O_CREAT | O_WRONLY | O_TRUNC, a[1] as u32),
+            x if x == SYS_creat => {
+                self.sys_open(n, AT_FDCWD, a[0], O_CREAT | O_WRONLY | O_TRUNC, a[1] as u32)
+            }
             _ if self.learn => {
                 if self.learned.insert(nr) {
-                    eprintln!("[minibox] learn: {} (nr {nr}) is not in the allow-list", table::name_of(nr));
+                    eprintln!(
+                        "[minibox] learn: {} (nr {nr}) is not in the allow-list",
+                        table::name_of(nr)
+                    );
                 }
                 Ok(Outcome::Continue)
             }
@@ -163,7 +181,8 @@ impl Sentry {
     /// live, so the handle can't belong to a recycled pid.
     fn proc_open(&self, n: &Notif, what: &str, flags: i32) -> Result<OwnedFd, i32> {
         let p = PathBuf::from(format!("/proc/{}/{what}", n.pid));
-        let fd = sys::openat2(libc::AT_FDCWD, &p, flags | libc::O_CLOEXEC, 0, 0).map_err(|_| libc::ESRCH)?;
+        let fd = sys::openat2(libc::AT_FDCWD, &p, flags | libc::O_CLOEXEC, 0, 0)
+            .map_err(|_| libc::ESRCH)?;
         if !self.id_valid(n.id) {
             return Err(libc::ESRCH);
         }
@@ -201,7 +220,11 @@ impl Sentry {
             p.to_path_buf()
         } else {
             // The kernel prints these links relative to the job's own root.
-            let link = if dirfd == libc::AT_FDCWD { format!("/proc/{}/cwd", n.pid) } else { format!("/proc/{}/fd/{dirfd}", n.pid) };
+            let link = if dirfd == libc::AT_FDCWD {
+                format!("/proc/{}/cwd", n.pid)
+            } else {
+                format!("/proc/{}/fd/{dirfd}", n.pid)
+            };
             let base = std::fs::read_link(link).map_err(|_| libc::EBADF)?;
             if !base.is_absolute() {
                 return Err(libc::ENOTDIR); // e.g. "pipe:[123]"
@@ -225,7 +248,14 @@ impl Sentry {
 
     // ---- open / openat / creat ------------------------------------------------
 
-    fn sys_open(&mut self, n: &Notif, dir_fd: i32, addr: u64, flags: i32, mode: u32) -> Result<Outcome, i32> {
+    fn sys_open(
+        &mut self,
+        n: &Notif,
+        dir_fd: i32,
+        addr: u64,
+        flags: i32,
+        mode: u32,
+    ) -> Result<Outcome, i32> {
         use libc::*;
         let path = self.read_path(n, dir_fd, addr)?;
         let creating = flags & O_CREAT != 0 || flags & O_TMPFILE == O_TMPFILE;
@@ -238,17 +268,46 @@ impl Sentry {
             return Err(EACCES);
         }
 
-        const VALID: i32 = O_ACCMODE | O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC | O_APPEND | O_NONBLOCK | O_DSYNC
-            | O_ASYNC | O_DIRECT | O_LARGEFILE | O_DIRECTORY | O_NOFOLLOW | O_NOATIME | O_SYNC | O_PATH | O_TMPFILE;
+        const VALID: i32 = O_ACCMODE
+            | O_CREAT
+            | O_EXCL
+            | O_NOCTTY
+            | O_TRUNC
+            | O_APPEND
+            | O_NONBLOCK
+            | O_DSYNC
+            | O_ASYNC
+            | O_DIRECT
+            | O_LARGEFILE
+            | O_DIRECTORY
+            | O_NOFOLLOW
+            | O_NOATIME
+            | O_SYNC
+            | O_PATH
+            | O_TMPFILE;
         // Our copy is always close-on-exec and non-blocking, so a FIFO with no
         // peer can't wedge the supervisor; the job's flags are restored below.
         let our_flags = (flags & VALID & !O_CLOEXEC) | O_CLOEXEC | O_NOCTTY | O_NONBLOCK;
-        let mode = if creating { mode & 0o7777 & !umask_of(n.pid) } else { 0 };
+        let mode = if creating {
+            mode & 0o7777 & !umask_of(n.pid)
+        } else {
+            0
+        };
 
         let root = self.proc_open(n, "root", O_PATH | O_DIRECTORY)?;
         let rel = path.strip_prefix("/").unwrap_or(&path);
-        let rel = if rel.as_os_str().is_empty() { Path::new(".") } else { rel };
-        match sys::openat2(root.as_raw_fd(), rel, our_flags, mode, sys::RESOLVE_IN_ROOT | sys::RESOLVE_NO_MAGICLINKS) {
+        let rel = if rel.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            rel
+        };
+        match sys::openat2(
+            root.as_raw_fd(),
+            rel,
+            our_flags,
+            mode,
+            sys::RESOLVE_IN_ROOT | sys::RESOLVE_NO_MAGICLINKS,
+        ) {
             Ok(fd) => {
                 // Check where the open *actually* landed (after symlinks), not
                 // what the path looked like: writes must hit the job's own tmpfs
@@ -286,7 +345,13 @@ impl Sentry {
             for d in WRITABLE_DIRS {
                 let rel = Path::new(d.trim_start_matches('/'));
                 let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
-                if let Ok(dfd) = sys::openat2(root.as_raw_fd(), rel, flags, 0, sys::RESOLVE_IN_ROOT | sys::RESOLVE_NO_SYMLINKS) {
+                if let Ok(dfd) = sys::openat2(
+                    root.as_raw_fd(),
+                    rel,
+                    flags,
+                    0,
+                    sys::RESOLVE_IN_ROOT | sys::RESOLVE_NO_SYMLINKS,
+                ) {
                     if let Some(st) = fstat(&dfd) {
                         devs.push(st.st_dev);
                     }
@@ -295,7 +360,12 @@ impl Sentry {
             self.writable_devs = Some(devs);
         }
         match fstat(fd) {
-            Some(st) => write_target_ok(st.st_mode, st.st_dev, st.st_rdev, self.writable_devs.as_deref().unwrap_or(&[])),
+            Some(st) => write_target_ok(
+                st.st_mode,
+                st.st_dev,
+                st.st_rdev,
+                self.writable_devs.as_deref().unwrap_or(&[]),
+            ),
             None => false,
         }
     }
@@ -328,12 +398,18 @@ fn status_field(pid: u32, key: &str) -> Option<String> {
 }
 
 fn umask_of(pid: u32) -> u32 {
-    status_field(pid, "Umask:").and_then(|v| u32::from_str_radix(&v, 8).ok()).unwrap_or(0o022)
+    status_field(pid, "Umask:")
+        .and_then(|v| u32::from_str_radix(&v, 8).ok())
+        .unwrap_or(0o022)
 }
 
 /// The pid as seen inside the job's own PID namespace (last NSpid entry).
 fn ns_pid(pid: u32) -> Option<u32> {
-    status_field(pid, "NSpid:")?.split_whitespace().last()?.parse().ok()
+    status_field(pid, "NSpid:")?
+        .split_whitespace()
+        .last()?
+        .parse()
+        .ok()
 }
 
 #[cfg(test)]
@@ -345,8 +421,17 @@ mod tests {
         let devs = [41, 42];
         assert!(write_target_ok(libc::S_IFREG | 0o644, 41, 0, &devs));
         assert!(write_target_ok(libc::S_IFDIR | 0o755, 42, 0, &devs));
-        assert!(!write_target_ok(libc::S_IFREG | 0o644, 7, 0, &devs), "file on a read-only bind");
-        assert!(write_target_ok(libc::S_IFCHR | 0o666, 5, libc::makedev(1, 3), &devs), "/dev/null");
-        assert!(!write_target_ok(libc::S_IFCHR | 0o666, 41, libc::makedev(1, 5), &devs), "/dev/zero, even on a writable dev");
+        assert!(
+            !write_target_ok(libc::S_IFREG | 0o644, 7, 0, &devs),
+            "file on a read-only bind"
+        );
+        assert!(
+            write_target_ok(libc::S_IFCHR | 0o666, 5, libc::makedev(1, 3), &devs),
+            "/dev/null"
+        );
+        assert!(
+            !write_target_ok(libc::S_IFCHR | 0o666, 41, libc::makedev(1, 5), &devs),
+            "/dev/zero, even on a writable dev"
+        );
     }
 }

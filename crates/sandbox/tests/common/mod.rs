@@ -15,7 +15,8 @@ pub struct Out {
 
 impl Out {
     pub fn report(&self) -> serde_json::Value {
-        serde_json::from_str(&self.stdout).unwrap_or_else(|e| panic!("bad JSON ({e}): {}\nstderr: {}", self.stdout, self.stderr))
+        serde_json::from_str(&self.stdout)
+            .unwrap_or_else(|e| panic!("bad JSON ({e}): {}\nstderr: {}", self.stdout, self.stderr))
     }
 }
 
@@ -42,7 +43,8 @@ pub struct TempDir(pub PathBuf);
 
 impl TempDir {
     pub fn new(tag: &str) -> TempDir {
-        let p = std::env::temp_dir().join(format!("minibox-{tag}-{}-{}", std::process::id(), rand()));
+        let p =
+            std::env::temp_dir().join(format!("minibox-{tag}-{}-{}", std::process::id(), rand()));
         std::fs::create_dir_all(&p).unwrap();
         TempDir(p)
     }
@@ -71,7 +73,11 @@ impl Drop for TempDir {
 fn rand() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_nanos() as u64 + N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos() as u64
+        + N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Is a host process with this exact command line still running?

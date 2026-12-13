@@ -51,12 +51,16 @@ fn named(spec: &str) -> (String, String) {
             return (n.to_string(), p.to_string());
         }
     }
-    let name = std::path::Path::new(spec).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = std::path::Path::new(spec)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
     (name, spec.to_string())
 }
 
 fn num<T: std::str::FromStr>(flag: &str, v: Option<&String>) -> T {
-    v.and_then(|s| s.parse().ok()).unwrap_or_else(|| die(format!("{flag} needs a number")))
+    v.and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| die(format!("{flag} needs a number")))
 }
 
 fn parse(args: &[String]) -> (Config, bool) {
@@ -68,34 +72,54 @@ fn parse(args: &[String]) -> (Config, bool) {
         let a = args[i].as_str();
         let mut val = || {
             i += 1;
-            args.get(i).cloned().unwrap_or_else(|| die(format!("{a} needs a value")))
+            args.get(i)
+                .cloned()
+                .unwrap_or_else(|| die(format!("{a} needs a value")))
         };
         match a {
             "--input" => {
                 let (name, p) = named(&val());
                 let abs = std::path::absolute(&p).unwrap_or_else(|e| die(format!("{p}: {e}")));
-                cfg.inputs.push(Bind { source: Source::Path(abs), name });
+                cfg.inputs.push(Bind {
+                    source: Source::Path(abs),
+                    name,
+                });
             }
             "--share-root" => share_root = Some(PathBuf::from(val())),
             "--share" => {
-                let root = share_root.clone().unwrap_or_else(|| die("--share needs --share-root first"));
+                let root = share_root
+                    .clone()
+                    .unwrap_or_else(|| die("--share needs --share-root first"));
                 let (name, rel) = named(&val());
-                cfg.inputs.push(Bind { source: Source::Beneath { root, rel: PathBuf::from(rel) }, name });
+                cfg.inputs.push(Bind {
+                    source: Source::Beneath {
+                        root,
+                        rel: PathBuf::from(rel),
+                    },
+                    name,
+                });
             }
             "--job" => {
                 let (name, p) = named(&val());
                 let abs = std::path::absolute(&p).unwrap_or_else(|e| die(format!("{p}: {e}")));
-                cfg.job_files.push(Bind { source: Source::Path(abs), name });
+                cfg.job_files.push(Bind {
+                    source: Source::Path(abs),
+                    name,
+                });
             }
             "--ro" => cfg.runtime.push(PathBuf::from(val())),
             "--out" => cfg.out_dir = Some(PathBuf::from(val())),
             "--env" => {
                 let kv = val();
-                let (k, v) = kv.split_once('=').unwrap_or_else(|| die("--env needs KEY=VALUE"));
+                let (k, v) = kv
+                    .split_once('=')
+                    .unwrap_or_else(|| die("--env needs KEY=VALUE"));
                 cfg.env.retain(|(ek, _)| ek != k);
                 cfg.env.push((k.into(), v.into()));
             }
-            "--timeout" => cfg.limits.timeout = Duration::from_secs_f64(num("--timeout", Some(&val()))),
+            "--timeout" => {
+                cfg.limits.timeout = Duration::from_secs_f64(num("--timeout", Some(&val())))
+            }
             "--work-mb" => cfg.limits.work_mb = num(a, Some(&val())),
             "--tmp-mb" => cfg.limits.tmp_mb = num(a, Some(&val())),
             "--mem-mb" => cfg.limits.mem_mb = Some(num(a, Some(&val()))),
@@ -111,7 +135,9 @@ fn parse(args: &[String]) -> (Config, bool) {
                 let v = val();
                 match Layer::parse(&v) {
                     Some(l) if l != Layer::Proc => cfg.set_layer(l, false),
-                    _ => die(format!("--disable: unknown layer {v:?} (landlock, seccomp, sentry)")),
+                    _ => die(format!(
+                        "--disable: unknown layer {v:?} (landlock, seccomp, sentry)"
+                    )),
                 }
             }
             "--learn" => cfg.learn = true,
@@ -151,7 +177,14 @@ fn check() -> i32 {
     println!("{}", r.to_json());
     match r.status {
         Status::Exited(0) => {
-            println!("ok: all layers active{}", if r.layers.proc_fs { "" } else { " (no /proc: mounting it is blocked here)" });
+            println!(
+                "ok: all layers active{}",
+                if r.layers.proc_fs {
+                    ""
+                } else {
+                    " (no /proc: mounting it is blocked here)"
+                }
+            );
             0
         }
         _ => 1,
@@ -163,14 +196,32 @@ fn check() -> i32 {
 /// Stricter than `seccomp=unconfined`, which is the alternative.
 fn docker_seccomp() -> String {
     use minibox::seccomp::table;
-    let mut names: Vec<String> = [table::ALLOW, table::ALLOW_NEW, table::ALLOW_ARCH, table::OPENS, table::OPENS_ARCH]
-        .iter()
-        .flat_map(|t| t.iter().map(|(_, n)| n.trim_start_matches("SYS_").to_string()))
-        .chain(table::X86_LEGACY_NAMES.iter().chain(table::WORKER_EXTRA_NAMES).map(|s| s.to_string()))
-        .collect();
+    let mut names: Vec<String> = [
+        table::ALLOW,
+        table::ALLOW_NEW,
+        table::ALLOW_ARCH,
+        table::OPENS,
+        table::OPENS_ARCH,
+    ]
+    .iter()
+    .flat_map(|t| {
+        t.iter()
+            .map(|(_, n)| n.trim_start_matches("SYS_").to_string())
+    })
+    .chain(
+        table::X86_LEGACY_NAMES
+            .iter()
+            .chain(table::WORKER_EXTRA_NAMES)
+            .map(|s| s.to_string()),
+    )
+    .collect();
     names.sort();
     names.dedup();
-    let list = names.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
+    let list = names
+        .iter()
+        .map(|n| format!("\"{n}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
         "{{\n  \"comment\": \"Generated by `minibox docker-seccomp`. Allows only what minibox workers and their sandboxed jobs need.\",\n  \"defaultAction\": \"SCMP_ACT_ERRNO\",\n  \"defaultErrnoRet\": 38,\n  \"architectures\": [\"SCMP_ARCH_X86_64\", \"SCMP_ARCH_AARCH64\"],\n  \"syscalls\": [\n    {{ \"action\": \"SCMP_ACT_ALLOW\", \"names\": [{list}] }}\n  ]\n}}\n"
     )

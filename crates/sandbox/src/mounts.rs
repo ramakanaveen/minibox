@@ -28,8 +28,15 @@ use std::path::{Path, PathBuf};
 const STAGING: &str = "/tmp";
 
 pub enum Entry {
-    Symlink { path: PathBuf, target: PathBuf },
-    Node { path: PathBuf, fd: OwnedFd, dir: bool },
+    Symlink {
+        path: PathBuf,
+        target: PathBuf,
+    },
+    Node {
+        path: PathBuf,
+        fd: OwnedFd,
+        dir: bool,
+    },
 }
 
 pub struct Named {
@@ -55,11 +62,30 @@ fn open_entry(path: &Path) -> Result<Option<Entry>, String> {
     };
     if meta.file_type().is_symlink() {
         let target = fs::read_link(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        return Ok(Some(Entry::Symlink { path: path.to_path_buf(), target }));
+        return Ok(Some(Entry::Symlink {
+            path: path.to_path_buf(),
+            target,
+        }));
     }
-    let fd = sys::openat2(libc::AT_FDCWD, path, libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW, 0, 0)
-        .map_err(|e| format!("open {}: {}", path.display(), std::io::Error::from_raw_os_error(e)))?;
-    Ok(Some(Entry::Node { path: path.to_path_buf(), fd, dir: meta.is_dir() }))
+    let fd = sys::openat2(
+        libc::AT_FDCWD,
+        path,
+        libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        0,
+        0,
+    )
+    .map_err(|e| {
+        format!(
+            "open {}: {}",
+            path.display(),
+            std::io::Error::from_raw_os_error(e)
+        )
+    })?;
+    Ok(Some(Entry::Node {
+        path: path.to_path_buf(),
+        fd,
+        dir: meta.is_dir(),
+    }))
 }
 
 fn is_dir_fd(fd: &OwnedFd) -> Result<bool, String> {
@@ -77,8 +103,20 @@ fn open_bind(b: &Bind, allow_dir: bool) -> Result<Named, String> {
         Source::Path(p) => sys::openat2(libc::AT_FDCWD, p, libc::O_PATH | libc::O_CLOEXEC, 0, 0)
             .map_err(|e| format!("{}: {}", p.display(), std::io::Error::from_raw_os_error(e)))?,
         Source::Beneath { root, rel } => {
-            let rootfd = sys::openat2(libc::AT_FDCWD, root, libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC, 0, 0)
-                .map_err(|e| format!("{}: {}", root.display(), std::io::Error::from_raw_os_error(e)))?;
+            let rootfd = sys::openat2(
+                libc::AT_FDCWD,
+                root,
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                0,
+                0,
+            )
+            .map_err(|e| {
+                format!(
+                    "{}: {}",
+                    root.display(),
+                    std::io::Error::from_raw_os_error(e)
+                )
+            })?;
             sys::openat2(
                 rootfd.as_raw_fd(),
                 rel,
@@ -87,8 +125,14 @@ fn open_bind(b: &Bind, allow_dir: bool) -> Result<Named, String> {
                 sys::RESOLVE_BENEATH | sys::RESOLVE_NO_MAGICLINKS,
             )
             .map_err(|e| match e {
-                libc::EXDEV | libc::ELOOP => format!("{}: escapes {}", rel.display(), root.display()),
-                e => format!("{}: {}", rel.display(), std::io::Error::from_raw_os_error(e)),
+                libc::EXDEV | libc::ELOOP => {
+                    format!("{}: escapes {}", rel.display(), root.display())
+                }
+                e => format!(
+                    "{}: {}",
+                    rel.display(),
+                    std::io::Error::from_raw_os_error(e)
+                ),
             })?
         }
     };
@@ -96,16 +140,29 @@ fn open_bind(b: &Bind, allow_dir: bool) -> Result<Named, String> {
     if dir && !allow_dir {
         return Err(format!("{}: must be a regular file", b.name));
     }
-    Ok(Named { name: b.name.clone(), fd, dir })
+    Ok(Named {
+        name: b.name.clone(),
+        fd,
+        dir,
+    })
 }
 
 /// Open everything the sandbox will contain. Runs in the sandbox's init,
 /// in the new mount namespace, before anything is mounted.
 pub fn prepare(cfg: &Config) -> Result<Prepared, String> {
-    let mut p = Prepared { runtime: Vec::new(), etc: Vec::new(), inputs: Vec::new(), job: Vec::new(), devs: Vec::new() };
+    let mut p = Prepared {
+        runtime: Vec::new(),
+        etc: Vec::new(),
+        inputs: Vec::new(),
+        job: Vec::new(),
+        devs: Vec::new(),
+    };
     for path in &cfg.runtime {
         if !path.is_absolute() || sys::normalize(path) != *path || path == Path::new("/") {
-            return Err(format!("runtime path {} must be absolute, normalised and not /", path.display()));
+            return Err(format!(
+                "runtime path {} must be absolute, normalised and not /",
+                path.display()
+            ));
         }
         p.runtime.extend(open_entry(path)?);
     }
@@ -121,9 +178,20 @@ pub fn prepare(cfg: &Config) -> Result<Prepared, String> {
     for b in &cfg.job_files {
         p.job.push(open_bind(b, false)?);
     }
-    for (dev, rw) in [("null", true), ("zero", false), ("urandom", false), ("random", false)] {
-        let fd = sys::openat2(libc::AT_FDCWD, &Path::new("/dev").join(dev), libc::O_PATH | libc::O_CLOEXEC, 0, 0)
-            .map_err(|e| format!("/dev/{dev}: {}", std::io::Error::from_raw_os_error(e)))?;
+    for (dev, rw) in [
+        ("null", true),
+        ("zero", false),
+        ("urandom", false),
+        ("random", false),
+    ] {
+        let fd = sys::openat2(
+            libc::AT_FDCWD,
+            &Path::new("/dev").join(dev),
+            libc::O_PATH | libc::O_CLOEXEC,
+            0,
+            0,
+        )
+        .map_err(|e| format!("/dev/{dev}: {}", std::io::Error::from_raw_os_error(e)))?;
         p.devs.push((dev, fd, rw));
     }
     Ok(p)
@@ -131,7 +199,13 @@ pub fn prepare(cfg: &Config) -> Result<Prepared, String> {
 
 // ---- inside the new namespaces -------------------------------------------------
 
-fn mount(src: Option<&str>, target: &Path, fstype: Option<&str>, flags: libc::c_ulong, data: Option<&str>) -> Result<(), String> {
+fn mount(
+    src: Option<&str>,
+    target: &Path,
+    fstype: Option<&str>,
+    flags: libc::c_ulong,
+    data: Option<&str>,
+) -> Result<(), String> {
     let (s, f, d) = (src.map(cstr), fstype.map(cstr), data.map(cstr));
     let t = cpath(target);
     let r = unsafe {
@@ -140,7 +214,8 @@ fn mount(src: Option<&str>, target: &Path, fstype: Option<&str>, flags: libc::c_
             t.as_ptr(),
             f.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
             flags,
-            d.as_ref().map_or(std::ptr::null(), |c| c.as_ptr() as *const libc::c_void),
+            d.as_ref()
+                .map_or(std::ptr::null(), |c| c.as_ptr() as *const libc::c_void),
         )
     };
     check(r, format!("mount {}", target.display())).map(|_| ())
@@ -179,7 +254,13 @@ fn bind_fd(fd: &OwnedFd, target: &Path, flags: libc::c_ulong) -> Result<(), Stri
         mount(Some(&src), target, None, libc::MS_BIND | libc::MS_REC, None)?;
     }
     let keep = locked_flags(target);
-    mount(None, target, None, libc::MS_BIND | libc::MS_REMOUNT | flags | keep, None)
+    mount(
+        None,
+        target,
+        None,
+        libc::MS_BIND | libc::MS_REMOUNT | flags | keep,
+        None,
+    )
 }
 
 fn under(root: &Path, p: &Path) -> PathBuf {
@@ -190,7 +271,11 @@ fn make_target(path: &Path, dir: bool) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
     }
-    let r = if dir { fs::create_dir_all(path) } else { fs::File::create(path).map(|_| ()) };
+    let r = if dir {
+        fs::create_dir_all(path)
+    } else {
+        fs::File::create(path).map(|_| ())
+    };
     r.map_err(|e| format!("create {}: {e}", path.display()))
 }
 
@@ -199,9 +284,11 @@ fn place(root: &Path, e: &Entry, flags: libc::c_ulong) -> Result<(), String> {
         Entry::Symlink { path, target } => {
             let at = under(root, path);
             if let Some(parent) = at.parent() {
-                fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
             }
-            std::os::unix::fs::symlink(target, &at).map_err(|e| format!("symlink {}: {e}", at.display()))
+            std::os::unix::fs::symlink(target, &at)
+                .map_err(|e| format!("symlink {}: {e}", at.display()))
         }
         Entry::Node { path, fd, dir } => {
             let at = under(root, path);
@@ -231,8 +318,20 @@ pub fn build_root(p: &Prepared, cfg: &Config) -> Result<bool, String> {
     let root = Path::new(STAGING);
 
     // Nothing we do from here on may propagate back to the host.
-    mount(None, Path::new("/"), None, libc::MS_REC | libc::MS_PRIVATE, None)?;
-    mount(Some("tmpfs"), root, Some("tmpfs"), libc::MS_NOSUID | libc::MS_NODEV, Some("size=16m,mode=0755"))?;
+    mount(
+        None,
+        Path::new("/"),
+        None,
+        libc::MS_REC | libc::MS_PRIVATE,
+        None,
+    )?;
+    mount(
+        Some("tmpfs"),
+        root,
+        Some("tmpfs"),
+        libc::MS_NOSUID | libc::MS_NODEV,
+        Some("size=16m,mode=0755"),
+    )?;
 
     for e in &p.runtime {
         place(root, e, RO)?;
@@ -243,7 +342,13 @@ pub fn build_root(p: &Prepared, cfg: &Config) -> Result<bool, String> {
         place(root, e, RO)?;
     }
     let (u, g) = (SANDBOX_UID, SANDBOX_UID);
-    write(root, "etc/passwd", &format!("root:x:0:0:root:/root:/usr/sbin/nologin\nsandbox:x:{u}:{g}:sandbox:/work:/bin/sh\n"))?;
+    write(
+        root,
+        "etc/passwd",
+        &format!(
+            "root:x:0:0:root:/root:/usr/sbin/nologin\nsandbox:x:{u}:{g}:sandbox:/work:/bin/sh\n"
+        ),
+    )?;
     write(root, "etc/group", &format!("root:x:0:\nsandbox:x:{g}:\n"))?;
     write(root, "etc/hosts", "127.0.0.1 localhost\n::1 localhost\n")?;
     write(root, "etc/hostname", "sandbox\n")?;
@@ -253,7 +358,11 @@ pub fn build_root(p: &Prepared, cfg: &Config) -> Result<bool, String> {
         let at = root.join("dev").join(name);
         make_target(&at, false)?;
         // No MS_NODEV here: these binds exist to be used as devices.
-        let flags = if *rw { libc::MS_NOSUID | libc::MS_NOEXEC } else { libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NOEXEC };
+        let flags = if *rw {
+            libc::MS_NOSUID | libc::MS_NOEXEC
+        } else {
+            libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NOEXEC
+        };
         bind_fd(fd, &at, flags)?;
     }
     tmpfs(&root.join("dev/shm"), cfg.limits.tmp_mb, "1777", DATA)?;
@@ -275,14 +384,22 @@ pub fn build_root(p: &Prepared, cfg: &Config) -> Result<bool, String> {
     tmpfs(&root.join("tmp"), cfg.limits.tmp_mb, "1777", DATA)?;
     // Tools that spill to /var/tmp (Polars, sort) share /tmp's space.
     make_target(&root.join("var"), true)?;
-    std::os::unix::fs::symlink("/tmp", root.join("var/tmp")).map_err(|e| format!("symlink /var/tmp: {e}"))?;
+    std::os::unix::fs::symlink("/tmp", root.join("var/tmp"))
+        .map_err(|e| format!("symlink /var/tmp: {e}"))?;
 
     make_target(&root.join("proc"), true)?;
     let proc_ok = if cfg.proc_fs {
-        mount(Some("proc"), &root.join("proc"), Some("proc"), DATA, None)
-            .map_err(|e| format!("{e} (a container needs --security-opt systempaths=unconfined)"))?;
-        for (l, t) in [("fd", "/proc/self/fd"), ("stdin", "/proc/self/fd/0"), ("stdout", "/proc/self/fd/1"), ("stderr", "/proc/self/fd/2")] {
-            std::os::unix::fs::symlink(t, root.join("dev").join(l)).map_err(|e| format!("symlink /dev/{l}: {e}"))?;
+        mount(Some("proc"), &root.join("proc"), Some("proc"), DATA, None).map_err(|e| {
+            format!("{e} (a container needs --security-opt systempaths=unconfined)")
+        })?;
+        for (l, t) in [
+            ("fd", "/proc/self/fd"),
+            ("stdin", "/proc/self/fd/0"),
+            ("stdout", "/proc/self/fd/1"),
+            ("stderr", "/proc/self/fd/2"),
+        ] {
+            std::os::unix::fs::symlink(t, root.join("dev").join(l))
+                .map_err(|e| format!("symlink /dev/{l}: {e}"))?;
         }
         true
     } else {
@@ -290,14 +407,23 @@ pub fn build_root(p: &Prepared, cfg: &Config) -> Result<bool, String> {
     };
 
     // Seal the root read-only, then make it "/" and drop the host's root.
-    mount(None, root, None, libc::MS_REMOUNT | libc::MS_BIND | RO, None)?;
+    mount(
+        None,
+        root,
+        None,
+        libc::MS_REMOUNT | libc::MS_BIND | RO,
+        None,
+    )?;
     let dot = cstr(".");
     unsafe {
         check(libc::chdir(cpath(root).as_ptr()), "chdir new root")?;
         if libc::syscall(libc::SYS_pivot_root, dot.as_ptr(), dot.as_ptr()) != 0 {
             return Err(last_err("pivot_root"));
         }
-        check(libc::umount2(dot.as_ptr(), libc::MNT_DETACH), "detach old root")?;
+        check(
+            libc::umount2(dot.as_ptr(), libc::MNT_DETACH),
+            "detach old root",
+        )?;
         check(libc::chdir(cstr("/").as_ptr()), "chdir /")?;
     }
     Ok(proc_ok)
@@ -305,7 +431,11 @@ pub fn build_root(p: &Prepared, cfg: &Config) -> Result<bool, String> {
 
 /// Close every fd >= 3 except those in `keep`.
 pub fn close_all_except(keep: &[RawFd]) {
-    let mut keep: Vec<u32> = keep.iter().filter(|&&f| f >= 3).map(|&f| f as u32).collect();
+    let mut keep: Vec<u32> = keep
+        .iter()
+        .filter(|&&f| f >= 3)
+        .map(|&f| f as u32)
+        .collect();
     keep.sort_unstable();
     let mut from = 3u32;
     for k in keep {

@@ -37,16 +37,34 @@ impl Report {
     pub fn outcome(&self) -> (JobState, Option<String>) {
         match self.status.as_str() {
             "exited" if self.exit_code == Some(0) => (JobState::Succeeded, None),
-            "exited" => (JobState::Failed, Some(format!("exit code {}", self.exit_code.unwrap_or(-1)))),
-            "signaled" => (JobState::Failed, Some(format!("killed by signal {}", self.signal.unwrap_or(0)))),
+            "exited" => (
+                JobState::Failed,
+                Some(format!("exit code {}", self.exit_code.unwrap_or(-1))),
+            ),
+            "signaled" => (
+                JobState::Failed,
+                Some(format!("killed by signal {}", self.signal.unwrap_or(0))),
+            ),
             "timeout" => (JobState::Timeout, Some("time limit exceeded".into())),
-            _ => (JobState::Error, Some(self.error.clone().unwrap_or_else(|| "sandbox failure".into()))),
+            _ => (
+                JobState::Error,
+                Some(
+                    self.error
+                        .clone()
+                        .unwrap_or_else(|| "sandbox failure".into()),
+                ),
+            ),
         }
     }
 }
 
 /// Arguments for `minibox run` for this job; `/work` is copied out to `out`.
-pub fn build_args(s: &Settings, store: &Store, spec: &JobSpec, out: &std::path::Path) -> Result<Vec<String>> {
+pub fn build_args(
+    s: &Settings,
+    store: &Store,
+    spec: &JobSpec,
+    out: &std::path::Path,
+) -> Result<Vec<String>> {
     let dir = store.job_dir(&spec.id).context("bad job id")?;
     let mut a: Vec<String> = vec!["run".into(), "--json".into()];
     let mut push = |k: &str, v: String| {
@@ -61,9 +79,23 @@ pub fn build_args(s: &Settings, store: &Store, spec: &JobSpec, out: &std::path::
         push("--mem-mb", m.to_string());
     }
     push("--out", out.display().to_string());
-    push("--job", format!("{}={}", spec.kind.code_file(), dir.join("job").join(spec.kind.code_file()).display()));
-    if spec.inputs.iter().any(|i| matches!(i, InputSpec::Share { .. })) {
-        let root = s.share_root.as_ref().context("job uses share inputs but SHARE_ROOT is not set on this worker")?;
+    push(
+        "--job",
+        format!(
+            "{}={}",
+            spec.kind.code_file(),
+            dir.join("job").join(spec.kind.code_file()).display()
+        ),
+    );
+    if spec
+        .inputs
+        .iter()
+        .any(|i| matches!(i, InputSpec::Share { .. }))
+    {
+        let root = s
+            .share_root
+            .as_ref()
+            .context("job uses share inputs but SHARE_ROOT is not set on this worker")?;
         push("--share-root", root.display().to_string());
     }
     for input in &spec.inputs {
@@ -96,13 +128,25 @@ pub async fn run(s: &Settings, args: &[String], timeout_s: u64) -> Result<Report
         .spawn()
         .with_context(|| format!("starting {}", s.minibox_bin.display()))?;
     // minibox enforces the job timeout itself; this only catches a wedged supervisor.
-    let out = tokio::time::timeout(Duration::from_secs(timeout_s + 60), child.wait_with_output())
-        .await
-        .context("minibox did not finish")??;
+    let out = tokio::time::timeout(
+        Duration::from_secs(timeout_s + 60),
+        child.wait_with_output(),
+    )
+    .await
+    .context("minibox did not finish")??;
     if !out.status.success() {
-        bail!("minibox failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim());
+        bail!(
+            "minibox failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
     }
-    serde_json::from_slice(&out.stdout).with_context(|| format!("unreadable minibox report: {}", String::from_utf8_lossy(&out.stdout)))
+    serde_json::from_slice(&out.stdout).with_context(|| {
+        format!(
+            "unreadable minibox report: {}",
+            String::from_utf8_lossy(&out.stdout)
+        )
+    })
 }
 
 /// Run `minibox check` and make sure every required layer is active.
@@ -118,9 +162,17 @@ pub async fn check_layers(s: &Settings) -> Result<serde_json::Value> {
         .lines()
         .find(|l| l.starts_with('{'))
         .and_then(|l| serde_json::from_str(l).ok())
-        .with_context(|| format!("minibox check gave no report: {text}{}", String::from_utf8_lossy(&out.stderr)))?;
+        .with_context(|| {
+            format!(
+                "minibox check gave no report: {text}{}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })?;
     if report.status != "exited" || report.exit_code != Some(0) {
-        bail!("the sandbox does not work on this host: {}", report.error.unwrap_or_default());
+        bail!(
+            "the sandbox does not work on this host: {}",
+            report.error.unwrap_or_default()
+        );
     }
     let l = &report.layers;
     for need in &s.required_layers {
@@ -170,14 +222,18 @@ mod tests {
 
     #[test]
     fn args_for_a_job() {
-        let mut s = Settings::for_tests("/data".into(), "redis://x".into(), "t".into(), "/m".into());
+        let mut s =
+            Settings::for_tests("/data".into(), "redis://x".into(), "t".into(), "/m".into());
         let store = Store::new("/data".into());
         let id = uuid::Uuid::new_v4().to_string();
         let fid = "a".repeat(64);
         let mut spec = JobSpec {
             id: id.clone(),
             kind: Kind::Sql,
-            inputs: vec![InputSpec::File { file_id: fid.clone(), name: "data.parquet".into() }],
+            inputs: vec![InputSpec::File {
+                file_id: fid.clone(),
+                name: "data.parquet".into(),
+            }],
             timeout_s: 9,
             created_at: 0,
         };
@@ -185,19 +241,43 @@ mod tests {
         let a = build_args(&s, &store, &spec, out).unwrap().join(" ");
         assert!(a.starts_with("run --json --timeout 9 "), "{a}");
         assert!(a.contains("--out /data/jobs/x/runs/r1/out"), "{a}");
-        assert!(a.contains(&format!("--input data.parquet=/data/files/{fid}.parquet")), "{a}");
-        assert!(a.contains(&format!("--job query.sql=/data/jobs/{id}/job/query.sql")), "{a}");
-        assert!(a.ends_with("-- python -I -B /opt/runtime/sql_runner.py /job/query.sql data.parquet"), "{a}");
+        assert!(
+            a.contains(&format!("--input data.parquet=/data/files/{fid}.parquet")),
+            "{a}"
+        );
+        assert!(
+            a.contains(&format!("--job query.sql=/data/jobs/{id}/job/query.sql")),
+            "{a}"
+        );
+        assert!(
+            a.ends_with("-- python -I -B /opt/runtime/sql_runner.py /job/query.sql data.parquet"),
+            "{a}"
+        );
 
-        spec.inputs.push(InputSpec::Share { path: "x/y.parquet".into(), name: "y.parquet".into() });
-        assert!(build_args(&s, &store, &spec, out).is_err(), "share input without SHARE_ROOT");
+        spec.inputs.push(InputSpec::Share {
+            path: "x/y.parquet".into(),
+            name: "y.parquet".into(),
+        });
+        assert!(
+            build_args(&s, &store, &spec, out).is_err(),
+            "share input without SHARE_ROOT"
+        );
         s.share_root = Some("/nas".into());
         let a = build_args(&s, &store, &spec, out).unwrap().join(" ");
-        assert!(a.contains("--share-root /nas") && a.contains("--share y.parquet=x/y.parquet"), "{a}");
-        assert!(a.ends_with("/job/query.sql data.parquet y.parquet"), "SQL inputs are passed in submission order: {a}");
+        assert!(
+            a.contains("--share-root /nas") && a.contains("--share y.parquet=x/y.parquet"),
+            "{a}"
+        );
+        assert!(
+            a.ends_with("/job/query.sql data.parquet y.parquet"),
+            "SQL inputs are passed in submission order: {a}"
+        );
 
         spec.kind = Kind::Python;
         let a = build_args(&s, &store, &spec, out).unwrap().join(" ");
-        assert!(a.ends_with("-- python -I -B /job/main.py"), "only SQL jobs get input names: {a}");
+        assert!(
+            a.ends_with("-- python -I -B /job/main.py"),
+            "only SQL jobs get input names: {a}"
+        );
     }
 }

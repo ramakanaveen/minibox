@@ -22,7 +22,9 @@ use crate::model::{valid_file_id, valid_job_id, JobSpec};
 
 /// An attempt token: 32 lowercase hex characters (a simple UUID).
 pub fn valid_run(r: &str) -> bool {
-    r.len() == 32 && r.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    r.len() == 32
+        && r.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 use anyhow::{Context, Result};
 use futures_util::{Stream, StreamExt};
@@ -51,7 +53,9 @@ impl Store {
 
     pub async fn init(&self) -> Result<()> {
         for d in ["files", "tmp", "jobs", "pins", "locks"] {
-            tokio::fs::create_dir_all(self.root.join(d)).await.with_context(|| format!("creating {}/{d}", self.root.display()))?;
+            tokio::fs::create_dir_all(self.root.join(d))
+                .await
+                .with_context(|| format!("creating {}/{d}", self.root.display()))?;
         }
         Ok(())
     }
@@ -80,8 +84,16 @@ impl Store {
     }
 
     /// Run `f` holding the lock that covers upload `file_id` (blocking).
-    fn with_file_lock<T>(root: &Path, file_id: &str, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
-        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join("locks").join(format!("{}.lock", &file_id[..2])))?;
+    fn with_file_lock<T>(
+        root: &Path,
+        file_id: &str,
+        f: impl FnOnce() -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(root.join("locks").join(format!("{}.lock", &file_id[..2])))?;
         lock.lock()?;
         let r = f();
         let _ = lock.unlock();
@@ -91,7 +103,11 @@ impl Store {
     /// Pin the uploads a job reads, so they can't expire before the job
     /// finishes, and mark them used. Ok(Err(id)) if an upload doesn't exist
     /// (any pins already taken are released).
-    pub async fn pin_inputs(&self, job_id: &str, file_ids: &[String]) -> Result<Result<(), String>> {
+    pub async fn pin_inputs(
+        &self,
+        job_id: &str,
+        file_ids: &[String],
+    ) -> Result<Result<(), String>> {
         anyhow::ensure!(valid_job_id(job_id), "bad job id");
         let root = self.root.clone();
         let (job, ids) = (job_id.to_string(), file_ids.to_vec());
@@ -134,7 +150,10 @@ impl Store {
     /// Mark a job directory as just used (results are kept JOB_TTL_S from completion).
     pub async fn touch_job(&self, id: &str) {
         if let Some(dir) = self.job_dir(id) {
-            let _ = tokio::task::spawn_blocking(move || std::fs::File::open(dir).and_then(|f| f.set_modified(std::time::SystemTime::now()))).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                std::fs::File::open(dir).and_then(|f| f.set_modified(std::time::SystemTime::now()))
+            })
+            .await;
         }
     }
 
@@ -146,7 +165,11 @@ impl Store {
     }
 
     /// Stream an upload to disk, hashing as we go. Returns (file_id, size).
-    pub async fn save_upload<S, E>(&self, mut body: S, max: u64) -> Result<(String, u64), UploadError>
+    pub async fn save_upload<S, E>(
+        &self,
+        mut body: S,
+        max: u64,
+    ) -> Result<(String, u64), UploadError>
     where
         S: Stream<Item = Result<bytes::Bytes, E>> + Unpin,
         E: std::fmt::Display,
@@ -155,7 +178,11 @@ impl Store {
         let tmp = self.root.join("tmp").join(uuid::Uuid::new_v4().to_string());
         let mut f = tokio::fs::File::create(&tmp).await.map_err(io)?;
         let mut hasher = Sha256::new();
-        let (mut size, mut head, mut tail) = (0u64, Vec::<u8>::with_capacity(4), Vec::<u8>::with_capacity(8));
+        let (mut size, mut head, mut tail) = (
+            0u64,
+            Vec::<u8>::with_capacity(4),
+            Vec::<u8>::with_capacity(8),
+        );
         let result = async {
             while let Some(chunk) = body.next().await {
                 let chunk = chunk.map_err(|e| UploadError::Io(e.to_string()))?;
@@ -209,10 +236,16 @@ impl Store {
     /// expire while people are still running jobs on it. Returns false if
     /// the file doesn't exist.
     pub async fn touch_file(&self, file_id: &str) -> bool {
-        let Some(p) = self.file_path(file_id) else { return false };
-        tokio::task::spawn_blocking(move || std::fs::File::open(p).and_then(|f| f.set_modified(std::time::SystemTime::now())).is_ok())
-            .await
-            .unwrap_or(false)
+        let Some(p) = self.file_path(file_id) else {
+            return false;
+        };
+        tokio::task::spawn_blocking(move || {
+            std::fs::File::open(p)
+                .and_then(|f| f.set_modified(std::time::SystemTime::now()))
+                .is_ok()
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// Write spec.json and the code file for a new job.
@@ -226,14 +259,18 @@ impl Store {
 
     pub async fn load_spec(&self, id: &str) -> Result<JobSpec> {
         let dir = self.job_dir(id).context("bad job id")?;
-        let raw = tokio::fs::read(dir.join("spec.json")).await.with_context(|| format!("reading spec of job {id}"))?;
+        let raw = tokio::fs::read(dir.join("spec.json"))
+            .await
+            .with_context(|| format!("reading spec of job {id}"))?;
         Ok(serde_json::from_slice(&raw)?)
     }
 
     /// Path of an output file of attempt `run`, if `rel` is a plain relative path inside out/.
     pub fn output_path(&self, id: &str, run: Option<&str>, rel: &str) -> Option<PathBuf> {
         let ok = !rel.is_empty()
-            && rel.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && !c.chars().any(|ch| ch.is_control()));
+            && rel.split('/').all(|c| {
+                !c.is_empty() && c != "." && c != ".." && !c.chars().any(|ch| ch.is_control())
+            });
         if !ok {
             return None;
         }
@@ -245,28 +282,57 @@ impl Store {
     /// - uploads not used for `upload_ttl` and not pinned by an unfinished job
     ///   (None keeps uploads forever). Pins of jobs whose directory is gone are
     ///   released first.
-    pub async fn sweep(&self, job_ttl: std::time::Duration, upload_ttl: Option<std::time::Duration>) -> usize {
+    pub async fn sweep(
+        &self,
+        job_ttl: std::time::Duration,
+        upload_ttl: Option<std::time::Duration>,
+    ) -> usize {
         let root = self.root.clone();
-        tokio::task::spawn_blocking(move || Self::sweep_blocking(&root, job_ttl, upload_ttl)).await.unwrap_or(0)
+        tokio::task::spawn_blocking(move || Self::sweep_blocking(&root, job_ttl, upload_ttl))
+            .await
+            .unwrap_or(0)
     }
 
-    fn sweep_blocking(root: &Path, job_ttl: std::time::Duration, upload_ttl: Option<std::time::Duration>) -> usize {
+    fn sweep_blocking(
+        root: &Path,
+        job_ttl: std::time::Duration,
+        upload_ttl: Option<std::time::Duration>,
+    ) -> usize {
         let older = |p: &Path, ttl: std::time::Duration| {
-            std::fs::symlink_metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > ttl)
+            std::fs::symlink_metadata(p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > ttl)
         };
-        let entries = |d: &Path| std::fs::read_dir(d).map(|rd| rd.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default();
+        let entries = |d: &Path| {
+            std::fs::read_dir(d)
+                .map(|rd| rd.flatten().map(|e| e.path()).collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
         let mut removed = 0;
         for sub in ["jobs", "tmp"] {
             for p in entries(&root.join(sub)) {
                 if older(&p, job_ttl) {
-                    let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+                    let r = if p.is_dir() {
+                        std::fs::remove_dir_all(&p)
+                    } else {
+                        std::fs::remove_file(&p)
+                    };
                     removed += r.is_ok() as usize;
                 }
             }
         }
-        let Some(upload_ttl) = upload_ttl else { return removed };
+        let Some(upload_ttl) = upload_ttl else {
+            return removed;
+        };
         for file in entries(&root.join("files")) {
-            let Some(id) = file.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".parquet")).filter(|id| valid_file_id(id)) else {
+            let Some(id) = file
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".parquet"))
+                .filter(|id| valid_file_id(id))
+            else {
                 continue;
             };
             if !older(&file, upload_ttl) {
@@ -276,7 +342,10 @@ impl Store {
             let deleted = Self::with_file_lock(root, id, || {
                 // Pins of jobs that no longer exist don't count.
                 for pin in entries(&pins) {
-                    let job = pin.file_name().and_then(|n| n.to_str()).map(|j| root.join("jobs").join(j));
+                    let job = pin
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|j| root.join("jobs").join(j));
                     if job.is_none_or(|j| !j.is_dir()) {
                         let _ = std::fs::remove_file(&pin);
                     }
@@ -307,7 +376,9 @@ mod tests {
         (Store::new(dir.clone()), dir)
     }
 
-    fn stream(chunks: Vec<&'static [u8]>) -> impl Stream<Item = Result<bytes::Bytes, std::io::Error>> + Unpin {
+    fn stream(
+        chunks: Vec<&'static [u8]>,
+    ) -> impl Stream<Item = Result<bytes::Bytes, std::io::Error>> + Unpin {
         futures_util::stream::iter(chunks.into_iter().map(|c| Ok(bytes::Bytes::from_static(c))))
     }
 
@@ -315,14 +386,32 @@ mod tests {
     async fn uploads_are_content_addressed_and_checked() {
         let (s, dir) = tmp_store();
         s.init().await.unwrap();
-        let (id, size) = s.save_upload(stream(vec![b"PAR1", b"some-bytes", b"PA", b"R1"]), 1024).await.unwrap();
+        let (id, size) = s
+            .save_upload(stream(vec![b"PAR1", b"some-bytes", b"PA", b"R1"]), 1024)
+            .await
+            .unwrap();
         assert_eq!(size, 18);
         assert!(s.file_exists(&id));
-        let (id2, _) = s.save_upload(stream(vec![b"PAR1some-bytesPAR1"]), 1024).await.unwrap();
+        let (id2, _) = s
+            .save_upload(stream(vec![b"PAR1some-bytesPAR1"]), 1024)
+            .await
+            .unwrap();
         assert_eq!(id, id2, "same bytes, same id");
-        assert_eq!(s.save_upload(stream(vec![b"hello world, not parquet"]), 1024).await, Err(UploadError::NotParquet));
-        assert_eq!(s.save_upload(stream(vec![b"PAR1", &[0u8; 100], b"PAR1"]), 50).await, Err(UploadError::TooLarge));
-        assert_eq!(std::fs::read_dir(dir.join("tmp")).unwrap().count(), 0, "failed uploads leave nothing behind");
+        assert_eq!(
+            s.save_upload(stream(vec![b"hello world, not parquet"]), 1024)
+                .await,
+            Err(UploadError::NotParquet)
+        );
+        assert_eq!(
+            s.save_upload(stream(vec![b"PAR1", &[0u8; 100], b"PAR1"]), 50)
+                .await,
+            Err(UploadError::TooLarge)
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.join("tmp")).unwrap().count(),
+            0,
+            "failed uploads leave nothing behind"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -336,20 +425,41 @@ mod tests {
         let day = std::time::Duration::from_secs(86400);
         let (s, dir) = tmp_store();
         s.init().await.unwrap();
-        let (old, _) = s.save_upload(stream(vec![b"PAR1old-filePAR1"]), 1024).await.unwrap();
-        let (used, _) = s.save_upload(stream(vec![b"PAR1used-filePAR1"]), 1024).await.unwrap();
-        let (again, _) = s.save_upload(stream(vec![b"PAR1uploaded-againPAR1"]), 1024).await.unwrap();
-        let (fresh, _) = s.save_upload(stream(vec![b"PAR1fresh-filePAR1"]), 1024).await.unwrap();
+        let (old, _) = s
+            .save_upload(stream(vec![b"PAR1old-filePAR1"]), 1024)
+            .await
+            .unwrap();
+        let (used, _) = s
+            .save_upload(stream(vec![b"PAR1used-filePAR1"]), 1024)
+            .await
+            .unwrap();
+        let (again, _) = s
+            .save_upload(stream(vec![b"PAR1uploaded-againPAR1"]), 1024)
+            .await
+            .unwrap();
+        let (fresh, _) = s
+            .save_upload(stream(vec![b"PAR1fresh-filePAR1"]), 1024)
+            .await
+            .unwrap();
         for id in [&old, &used, &again] {
             age(&s.file_path(id).unwrap(), 10);
         }
         assert!(s.touch_file(&used).await, "a job used it");
-        s.save_upload(stream(vec![b"PAR1uploaded-againPAR1"]), 1024).await.unwrap();
-        assert!(!s.touch_file(&"0".repeat(64)).await, "unknown files can't be touched");
+        s.save_upload(stream(vec![b"PAR1uploaded-againPAR1"]), 1024)
+            .await
+            .unwrap();
+        assert!(
+            !s.touch_file(&"0".repeat(64)).await,
+            "unknown files can't be touched"
+        );
         std::fs::write(dir.join("files").join("notes.txt"), "not an upload").unwrap();
         age(&dir.join("files").join("notes.txt"), 10);
 
-        assert_eq!(s.sweep(day, None).await, 0, "no upload TTL: uploads are kept");
+        assert_eq!(
+            s.sweep(day, None).await,
+            0,
+            "no upload TTL: uploads are kept"
+        );
         assert!(s.file_exists(&old));
 
         assert_eq!(s.sweep(day, Some(7 * day)).await, 1);
@@ -357,7 +467,10 @@ mod tests {
         for id in [&used, &again, &fresh] {
             assert!(s.file_exists(id), "recently used uploads are kept");
         }
-        assert!(dir.join("files").join("notes.txt").exists(), "only *.parquet uploads are swept");
+        assert!(
+            dir.join("files").join("notes.txt").exists(),
+            "only *.parquet uploads are swept"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -380,20 +493,39 @@ mod tests {
         let (s, _) = tmp_store();
         let id = uuid::Uuid::new_v4().to_string();
         let run = uuid::Uuid::new_v4().simple().to_string();
-        assert!(s.output_path(&id, Some(&run), "result.json").unwrap().ends_with(format!("runs/{run}/out/result.json")));
-        assert!(s.output_path(&id, None, "a/b.csv").unwrap().ends_with(format!("{id}/out/a/b.csv")), "legacy layout");
+        assert!(s
+            .output_path(&id, Some(&run), "result.json")
+            .unwrap()
+            .ends_with(format!("runs/{run}/out/result.json")));
+        assert!(
+            s.output_path(&id, None, "a/b.csv")
+                .unwrap()
+                .ends_with(format!("{id}/out/a/b.csv")),
+            "legacy layout"
+        );
         for bad in ["", "../spec.json", "a/../../x", "/etc/passwd", "a//b"] {
             assert!(s.output_path(&id, Some(&run), bad).is_none(), "{bad}");
         }
-        for bad_run in ["", "..", "../../etc", &run.to_uppercase(), &format!("{run}0")] {
-            assert!(s.output_path(&id, Some(bad_run), "x").is_none(), "{bad_run}");
+        for bad_run in [
+            "",
+            "..",
+            "../../etc",
+            &run.to_uppercase(),
+            &format!("{run}0"),
+        ] {
+            assert!(
+                s.output_path(&id, Some(bad_run), "x").is_none(),
+                "{bad_run}"
+            );
         }
         assert!(s.output_path("not-a-uuid", None, "x").is_none());
     }
 
     async fn job(s: &Store) -> String {
         let id = uuid::Uuid::new_v4().to_string();
-        tokio::fs::create_dir_all(s.job_dir(&id).unwrap()).await.unwrap();
+        tokio::fs::create_dir_all(s.job_dir(&id).unwrap())
+            .await
+            .unwrap();
         id
     }
 
@@ -402,18 +534,30 @@ mod tests {
         let day = std::time::Duration::from_secs(86400);
         let (s, dir) = tmp_store();
         s.init().await.unwrap();
-        let (fid, _) = s.save_upload(stream(vec![b"PAR1pinnedPAR1"]), 1024).await.unwrap();
+        let (fid, _) = s
+            .save_upload(stream(vec![b"PAR1pinnedPAR1"]), 1024)
+            .await
+            .unwrap();
         let j = job(&s).await;
-        assert_eq!(s.pin_inputs(&j, std::slice::from_ref(&fid)).await.unwrap(), Ok(()));
+        assert_eq!(
+            s.pin_inputs(&j, std::slice::from_ref(&fid)).await.unwrap(),
+            Ok(())
+        );
         age(&s.file_path(&fid).unwrap(), 30);
         assert_eq!(s.sweep(day, Some(day)).await, 0);
-        assert!(s.file_exists(&fid), "a queued job's input survives any wait");
+        assert!(
+            s.file_exists(&fid),
+            "a queued job's input survives any wait"
+        );
         s.unpin_inputs(&j, std::slice::from_ref(&fid)).await;
         assert_eq!(s.sweep(day, Some(day)).await, 1);
         assert!(!s.file_exists(&fid), "unpinned and unused: deleted");
 
         // Pins of jobs that no longer exist don't keep a file alive.
-        let (fid, _) = s.save_upload(stream(vec![b"PAR1orphanPAR1"]), 1024).await.unwrap();
+        let (fid, _) = s
+            .save_upload(stream(vec![b"PAR1orphanPAR1"]), 1024)
+            .await
+            .unwrap();
         let gone = uuid::Uuid::new_v4().to_string();
         std::fs::create_dir_all(dir.join("pins").join(&fid)).unwrap();
         std::fs::write(dir.join("pins").join(&fid).join(&gone), b"").unwrap();
@@ -421,7 +565,11 @@ mod tests {
         assert_eq!(s.sweep(day, Some(day)).await, 1);
         assert!(!dir.join("pins").join(&fid).exists());
 
-        assert_eq!(s.pin_inputs(&j, std::slice::from_ref(&fid)).await.unwrap(), Err(fid.clone()), "missing upload");
+        assert_eq!(
+            s.pin_inputs(&j, std::slice::from_ref(&fid)).await.unwrap(),
+            Err(fid.clone()),
+            "missing upload"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -432,7 +580,8 @@ mod tests {
         let (s, dir) = tmp_store();
         s.init().await.unwrap();
         for i in 0..200 {
-            let body: &'static [u8] = Box::leak(format!("PAR1race-{i}PAR1").into_bytes().into_boxed_slice());
+            let body: &'static [u8] =
+                Box::leak(format!("PAR1race-{i}PAR1").into_bytes().into_boxed_slice());
             let (fid, _) = s.save_upload(stream(vec![body]), 1024).await.unwrap();
             age(&s.file_path(&fid).unwrap(), 30);
             let j = job(&s).await;
@@ -440,7 +589,13 @@ mod tests {
             let sweep = tokio::spawn(async move { s1.sweep(day, Some(day)).await });
             let pin = tokio::spawn(async move { s2.pin_inputs(&j, &[f]).await.unwrap() });
             let (_, pinned) = (sweep.await.unwrap(), pin.await.unwrap());
-            assert_eq!(pinned.is_ok(), s.file_exists(&fid), "round {i}: accepted={} but file exists={}", pinned.is_ok(), s.file_exists(&fid));
+            assert_eq!(
+                pinned.is_ok(),
+                s.file_exists(&fid),
+                "round {i}: accepted={} but file exists={}",
+                pinned.is_ok(),
+                s.file_exists(&fid)
+            );
         }
         std::fs::remove_dir_all(dir).ok();
     }
@@ -452,7 +607,8 @@ mod tests {
         let (s, dir) = tmp_store();
         s.init().await.unwrap();
         for i in 0..200 {
-            let body: &'static [u8] = Box::leak(format!("PAR1again-{i}PAR1").into_bytes().into_boxed_slice());
+            let body: &'static [u8] =
+                Box::leak(format!("PAR1again-{i}PAR1").into_bytes().into_boxed_slice());
             let (fid, _) = s.save_upload(stream(vec![body]), 1024).await.unwrap();
             age(&s.file_path(&fid).unwrap(), 30);
             let (s1, s2) = (s.clone(), s.clone());
@@ -461,7 +617,10 @@ mod tests {
             sweep.await.unwrap();
             let (again, _) = up.await.unwrap().unwrap();
             assert_eq!(again, fid);
-            assert!(s.file_exists(&fid), "round {i}: the upload succeeded, so its file must exist");
+            assert!(
+                s.file_exists(&fid),
+                "round {i}: the upload succeeded, so its file must exist"
+            );
         }
         std::fs::remove_dir_all(dir).ok();
     }

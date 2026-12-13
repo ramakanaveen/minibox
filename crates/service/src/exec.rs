@@ -114,6 +114,9 @@ pub struct Run<'a> {
     pub params: &'a str,
     /// Caller inputs: name in /input -> absolute host path.
     pub inputs: &'a [(String, PathBuf)],
+    /// Share inputs: name in /input -> path beneath SHARE_ROOT, resolved by
+    /// minibox strictly inside it (as for v1 jobs).
+    pub shares: &'a [(String, String)],
     pub timeout_s: u64,
 }
 
@@ -125,7 +128,7 @@ impl Run<'_> {
         std::fs::create_dir_all(dir.join("out"))?;
         match self.profile.adapter {
             Adapter::PythonMain => {
-                std::fs::write(job.join("script.py"), self.script)?;
+                std::fs::write(job.join(self.profile.adapter.script_file()), self.script)?;
                 std::fs::write(job.join("launcher.py"), PYTHON_MAIN_LAUNCHER)?;
             }
         }
@@ -160,6 +163,12 @@ impl Run<'_> {
         for (name, path) in self.profile.datasets.iter().chain(self.inputs) {
             push("--input", format!("{name}={}", path.display()));
         }
+        if let (Some(root), false) = (&s.share_root, self.shares.is_empty()) {
+            push("--share-root", root.display().to_string());
+            for (name, rel) in self.shares {
+                push("--share", format!("{name}={rel}"));
+            }
+        }
         let bin = env.join(".venv").join("bin");
         push("--env", format!("PATH={}:/usr/bin:/bin", bin.display()));
         if env.join("lib").is_dir() {
@@ -182,9 +191,22 @@ impl Run<'_> {
 
     /// Prepare `dir`, run the sandbox, and return its report. Outputs are left in `dir/out`.
     pub async fn execute(&self, dir: &Path) -> Result<Report> {
+        anyhow::ensure!(
+            self.shares.is_empty() || self.settings.share_root.is_some(),
+            "the job uses share inputs but SHARE_ROOT is not set here"
+        );
         self.prepare(dir)?;
         sandbox::run(self.settings, &self.args(dir), self.timeout_s).await
     }
+}
+
+/// A run's final state and error message, the same for `boxd run` and the worker.
+pub fn outcome(report: &Report) -> (crate::model::JobState, Option<String>) {
+    let (state, error) = report.outcome();
+    if report.status == "exited" && report.exit_code == Some(ADAPTER_ERROR_EXIT) {
+        return (state, Some("adapter error: see logs.stderr".into()));
+    }
+    (state, error)
 }
 
 /// main()'s return value, if the run wrote a valid result.json: the JSON
@@ -256,6 +278,7 @@ mod tests {
             script: "",
             params: exact,
             inputs: &[],
+            shares: &[],
             timeout_s: 1,
         };
         run.prepare(&d).unwrap();
@@ -292,7 +315,8 @@ mod tests {
 
     #[test]
     fn the_sandbox_sees_only_the_profile() {
-        let s = Settings::for_tests("/data".into(), "/m".into());
+        let mut s = Settings::for_tests("/data".into(), "/m".into());
+        s.share_root = Some("/nas".into());
         let p = profile();
         let params = r#"{"notional": 1}"#;
         let inputs = vec![("trades.csv".to_string(), PathBuf::from("/home/me/t.csv"))];
@@ -302,6 +326,7 @@ mod tests {
             script: "",
             params,
             inputs: &inputs,
+            shares: &[("s.csv".to_string(), "team/s.csv".to_string())],
             timeout_s: 20,
         };
         let a = run.args(Path::new("/tmp/run1")).join(" ");
@@ -312,6 +337,7 @@ mod tests {
             "--job script.py=/tmp/run1/job/script.py",
             "--job params.json=/tmp/run1/job/params.json",
             "--input market.json=/srv/snap/market.json --input trades.csv=/home/me/t.csv",
+            "--share-root /nas --share s.csv=team/s.csv",
             "--env PATH=/opt/minibox-profiles/quant-demo/1/.venv/bin:/usr/bin:/bin",
             "-- /opt/minibox-profiles/quant-demo/1/.venv/bin/python -I -B /job/launcher.py",
         ] {

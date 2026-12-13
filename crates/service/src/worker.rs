@@ -9,9 +9,11 @@
 //!   otherwise the reaper would hand a still-running job to another worker.
 //! - **chores**: the reaper and the hourly sweep; one worker at a time runs each.
 
+use crate::exec;
 use crate::model::{InputSpec, JobSpec, JobState};
+use crate::profiles::{self, Profiles, Resolved};
 use crate::queue::{now, Complete, Queue, Start};
-use crate::sandbox;
+use crate::sandbox::{self, Report};
 use crate::settings::Settings;
 use crate::store::Store;
 use anyhow::Result;
@@ -31,6 +33,8 @@ pub struct Worker {
     settings: Arc<Settings>,
     store: Store,
     queue: Queue,
+    /// PROFILES_FILE, read at start-up (restart to pick up changes).
+    profiles: Profiles,
 }
 
 /// Run the task made by `make` until `stop` is set, restarting it with
@@ -103,6 +107,7 @@ impl Worker {
         let store = Store::new(settings.data_dir.clone());
         store.init().await?;
         let queue = Queue::open(&settings.data_dir, settings.job_ttl_s)?;
+        let profiles = Profiles::load(&settings.profiles_file, Some(&settings.data_dir))?;
         let host = std::fs::read_to_string("/etc/hostname")
             .map(|h| h.trim().to_string())
             .unwrap_or_else(|_| "worker".into());
@@ -112,6 +117,7 @@ impl Worker {
             settings,
             store,
             queue,
+            profiles,
         })
     }
 
@@ -256,15 +262,25 @@ impl Worker {
             for id in file_ids(spec) {
                 self.store.touch_file(&id).await;
             }
-            let args = sandbox::build_args(&self.settings, &self.store, spec, &run.join("out"))?;
-            let report = sandbox::run(&self.settings, &args, spec.timeout_s).await?;
+            let report = match &spec.profile {
+                None => {
+                    let args =
+                        sandbox::build_args(&self.settings, &self.store, spec, &run.join("out"))?;
+                    sandbox::run(&self.settings, &args, spec.timeout_s).await?
+                }
+                Some(resolved) => self.run_profile(spec, resolved, &run).await?,
+            };
             tokio::fs::write(run.join("report.json"), serde_json::to_vec(&report)?).await?;
             anyhow::Ok(report)
         }
         .await;
         match result {
             Ok(report) => {
-                let (state, error) = report.outcome();
+                let (state, error) = if spec.profile.is_some() {
+                    exec::outcome(&report)
+                } else {
+                    report.outcome()
+                };
                 let mut f = vec![
                     ("status", state.as_str().to_string()),
                     ("finished_at", now().to_string()),
@@ -283,6 +299,61 @@ impl Worker {
                 error_fields(&e)
             }
         }
+    }
+
+    /// A profile job: check that the revision, build manifest and dataset
+    /// snapshots are exactly those it was admitted with (on every attempt, so
+    /// a retry never runs against something else), then run it through the
+    /// same execution path as `boxd run`.
+    async fn run_profile(
+        &self,
+        spec: &JobSpec,
+        resolved: &Resolved,
+        run: &std::path::Path,
+    ) -> Result<Report> {
+        let cache = self.store.root().join("cache").join("datasets");
+        let current = self.profiles.get(&resolved.profile);
+        let verified = {
+            let (current, resolved, cache) = (current.cloned(), resolved.clone(), cache.clone());
+            tokio::task::spawn_blocking(move || {
+                profiles::verify(current.as_ref(), &resolved, Some(&cache))
+            })
+            .await?
+        };
+        verified.map_err(anyhow::Error::msg)?;
+        let profile = current.expect("verified");
+        let job = self
+            .store
+            .job_dir(&spec.id)
+            .ok_or_else(|| anyhow::anyhow!("bad job id"))?
+            .join("job");
+        let script = tokio::fs::read_to_string(job.join(profile.adapter.script_file())).await?;
+        let params = tokio::fs::read_to_string(job.join("params.json")).await?;
+        let mut inputs = Vec::new();
+        let mut shares = Vec::new();
+        for input in &spec.inputs {
+            match input {
+                InputSpec::File { file_id, name } => {
+                    let p = self
+                        .store
+                        .file_path(file_id)
+                        .ok_or_else(|| anyhow::anyhow!("bad file id"))?;
+                    inputs.push((name.clone(), p));
+                }
+                InputSpec::Share { path, name } => shares.push((name.clone(), path.clone())),
+            }
+        }
+        exec::Run {
+            settings: &self.settings,
+            profile,
+            script: &script,
+            params: &params,
+            inputs: &inputs,
+            shares: &shares,
+            timeout_s: spec.timeout_s,
+        }
+        .execute(run)
+        .await
     }
 
     /// Re-queue jobs of dead workers, delete expired data.

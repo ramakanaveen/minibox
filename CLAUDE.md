@@ -16,7 +16,7 @@ Follow [the build instructions](docs/script-execution.md) in order. Start with a
   - `seccomp/{table,filter}.rs`: allow-list BPF.
   - `sentry.rs`: emulated opens, gVisor style.
 - `crates/service`: binary **`boxd`** (`api` | `worker` | `all`). Built on axum and tokio. No Redis (removed in v0.3): the queue is files in `DATA_DIR`.
-  - Modules: settings, model (validation), store (DATA_DIR layout), queue (file-based reliable queue in DATA_DIR), fslock (flock + in-process mutex), sandbox (runs the minibox CLI), worker, api.
+  - Modules: settings (`API_KEYS` entries `secret` or `name:secret`), model (validation; v1 `Submit`, v2 `SubmitV2`), store (DATA_DIR layout; uploads `files/<sha>.parquet` or `.data` by content, v1 Parquet only), queue (file-based reliable queue in DATA_DIR), fslock (flock + in-process mutex), sandbox (v1 kinds: runs the minibox CLI), worker (v1 kinds via sandbox.rs, profile jobs via exec.rs after re-verifying pins each attempt), api (`/v1/*` unchanged but exact `result`; `/v2/{files,profiles,jobs}`; restricted profiles need a named allowed key, never with auth off).
   - Profiles (section 1 of docs/script-execution.md, see docs/profiles.md): `profiles` (PROFILES_FILE TOML, validation, pinning by uv.lock/dataset SHA-256, timeouts), `exec` (shared profile execution: run dir, minibox args with `--no-ro /opt/runtime --ro <env>`), `cli_run` (`boxd run`, one-shot, no DATA_DIR; `boxd check-env`, the build's import check through the same exec path).
   - Exact numbers: params text is passed byte for byte (never re-encoded); the launcher parses fractions as `Decimal` and writes `int`/`Decimal` exactly; `result` is embedded as `RawValue`. Never route params/results through `serde_json::Value` (it rounds big numbers).
   - Profile environments are published only by `deploy/build-profile.sh`. Ready = `minibox-profile.json` (build manifest) present, `.minibox-build-in-progress` marker absent, and the top directory without write bits (or on a read-only mount); rerunning the build finishes an interrupted publication. The marker is removed only after the tree is read-only. The script removes only directories carrying its marker. Runs pin `lock_sha256` + `manifest_sha256`.
@@ -61,13 +61,13 @@ Implementation notes:
 - SQL runner: inputs passed in submission order (first = `data`), view names validated in `model.rs` and the runner; results streamed; fractional decimals as exact strings.
 
 ## Testing (all must pass before a commit)
-- `dev/test.sh` runs 151 tests:
-  - runtime: 34 pytest (SQL runner, python-main launcher incl. exact numbers, quant wheel matches its source and is tracked by git; dev-only venv `/opt/runtime-test`, never in the sandbox runtime);
+- `dev/test.sh` runs 165 tests:
+  - runtime: 39 pytest (SQL runner, python-main launcher incl. exact numbers, quant wheel matches its source and is tracked by git, example client keeps numbers exact; dev-only venv `/opt/runtime-test`, never in the sandbox runtime);
   - sandbox: 12 unit + 17 escape + 10 functional;
-  - service: 49 unit (incl. queue races across processes, fslock, profiles) + 19 integration + 10 `boxd run`/profile builds (`tests/run.rs`).
+  - service: 52 unit (incl. queue races across processes, fslock, profiles, named keys) + 25 integration (v1, and v2: CLI vs HTTP identical exact results, restricted profiles, per-attempt pins, any-format uploads, shares) + 10 `boxd run`/profile builds (`tests/run.rs`).
 
   Escape tests run every attack goal under each layer configuration.
-- `deploy/e2e.sh` runs the docker compose deployment: 50 jobs on 3 workers, then a worker is killed mid-job and the job is re-queued, then the example client's smoke test. With `NFS_SERVER`/`NFS_EXPORT` set it puts DATA_DIR on NFSv4 (`docker-compose.nfs.yml`); CI runs both. Locally: an NFS server container needs a volume-backed export with `fsid=0`.
+- `deploy/e2e.sh` runs the docker compose deployment (image target `runtime-demo` = runtime + quant-demo profile): 50 jobs on 3 workers, 12 exact v2 profile jobs + a CSV upload job, then a worker is killed mid-job and the job is re-queued, then the example client's smoke test (incl. v2). With `NFS_SERVER`/`NFS_EXPORT` set it puts DATA_DIR on NFSv4 (`docker-compose.nfs.yml`); CI runs both. Locally: an NFS server container needs a volume-backed export with `fsid=0`.
 - Verified on Docker Desktop, arm64, kernel 7.0, Landlock ABI 8.
 - GitHub Actions (`.github/workflows/test.yml`): a lint job (`cargo fmt --check`, `cargo clippy -D warnings`), `dev/test.sh` on x86_64 and arm64 Ubuntu 24.04, then `deploy/e2e.sh` on x86_64.
 - Code is `rustfmt`-formatted (default settings); run `dev/shell.sh -c 'cargo fmt --all'` before committing.

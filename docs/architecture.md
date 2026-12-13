@@ -17,7 +17,7 @@ This document explains how minibox works inside: the service, the queue, and how
 
 ```
             ┌──────────────── shared DATA_DIR (volume / PVC / NAS) ────────────────┐
-            │  files/<sha256>.parquet    jobs/<id>/{spec.json, status.json, job/,   │
+            │  files/<sha256>.{parquet,data} jobs/<id>/{spec.json, status.json, job/,│
             │  queue/{pending, claimed,             runs/<attempt>/}               │
             │         workers}           pins/  locks/                             │
             └──────▲─────────────────────────────────────────────▲─────────────────┘
@@ -41,6 +41,11 @@ There are only two kinds of process and one shared folder. There is no database,
 - **`DATA_DIR`:** must be the same storage for the API and every worker. Locally that's a Docker volume; on Kubernetes or OpenShift, a ReadWriteMany volume. It holds uploads, job directories **and the queue**.
 
 `boxd all` runs the API and a worker in one process. With a local disk, that's a complete standalone deployment.
+
+**Profile jobs (v2)** follow the same path, with these differences:
+- **Admission:** the API also resolves the profile and records its revision and dataset hashes (`profile` in `spec.json`). It writes `job/script.py` and `job/params.json`, the latter as the caller's exact JSON text.
+- **Execution:** the worker re-verifies those pins on every attempt, then runs the job through `exec.rs`, the code `boxd run` uses. That code mounts only the profile's environment (`--no-ro /opt/runtime --ro <environment>`), the datasets and the inputs. Uploads of any format live beside Parquet ones (`files/<sha256>.data`).
+- **v1 jobs** still build their arguments in `sandbox.rs`.
 
 ## The queue
 
@@ -250,7 +255,7 @@ The Sentry is an independent check on the filesystem: even if a bug let the job 
 | `crates/service/src/worker.rs` | Worker slots and chores. |
 | `crates/service/src/sandbox.rs` | Building `minibox` arguments, parsing reports, layer check. |
 | `crates/service/src/profiles.rs` | Runtime profiles: `PROFILES_FILE`, validation, pinning (uv.lock and dataset SHA-256), timeouts. |
-| `crates/service/src/exec.rs` | The shared profile execution path: run directory, adapter files, `minibox` arguments, result. |
+| `crates/service/src/exec.rs` | The shared profile execution path (`boxd run` and workers): run directory, adapter files, `minibox` arguments, outcome, exact result. |
 | `crates/service/src/cli_run.rs` | `boxd run`, the one-shot local command. |
 | `runtime/launchers/python_main.py` | The python-main adapter's launcher: calls `main(params)`, writes `result.json`. |
 | `runtime/sql_runner.py` | The DuckDB runner for `kind: sql`. |

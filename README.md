@@ -101,7 +101,7 @@ Build profile versions with `deploy/build-profile.sh`. It can work fully offline
 
 ### API
 
-All `/v1` routes need `Authorization: Bearer <key>` when `API_KEYS` is set.
+All `/v1` and `/v2` routes need `Authorization: Bearer <key>` when `API_KEYS` is set. v1 runs Python, SQL or shell code over Parquet files. v2 runs scripts with [profiles](docs/profiles.md): typed, exact parameters, uploads of any format, and the same execution engine as `boxd run`.
 
 | Route | |
 |---|---|
@@ -109,6 +109,10 @@ All `/v1` routes need `Authorization: Bearer <key>` when `API_KEYS` is set.
 | `POST /v1/jobs` | Submit a job. Returns `202 {job_id, status: "queued"}`, or `429` when the queue is full. |
 | `GET /v1/jobs/{id}?wait=N` | Status and results. Long-polls up to 30 s until the job finishes. |
 | `GET /v1/jobs/{id}/files/{path}` | Download a file the job wrote to `/work`. |
+| `POST /v2/files` | Upload any file (Parquet, CSV, JSON, ...). Returns `201 {file_id, size, parquet}`. |
+| `GET /v2/profiles` | The profiles this key may use. |
+| `POST /v2/jobs` | `{profile, parameters, script, inputs, limits}`. Returns `202`; `403` for a restricted profile the key may not use. |
+| `GET /v2/jobs/{id}?wait=N` | Status and results, in the shape of `boxd run`'s report, with `result` exact. |
 | `GET /healthz` | Liveness and queue depth (no auth). |
 
 ```bash
@@ -156,7 +160,7 @@ curl -s -H "Authorization: Bearer $KEY" "localhost:8080/v1/jobs/$JOB?wait=30"
 |---|---|---|
 | `DATA_DIR` | `/data` | Shared storage (volume, PVC or NAS) for uploads, job dirs and the queue. Needs atomic rename and `flock` (local disk, NFSv4, CephFS, EFS…). |
 | `BIND` | `0.0.0.0:8080` | API listen address. |
-| `API_KEYS` | (empty = no auth) | Comma-separated bearer tokens. |
+| `API_KEYS` | (empty = no auth) | Comma-separated bearer tokens: `secret` or `name:secret`. Named keys can be granted restricted profiles (`allowed_keys`). |
 | `MAX_UPLOAD_MB` / `MAX_CODE_KB` / `MAX_INPUTS` / `MAX_QUEUE` | 2048 / 256 / 16 / 10000 | Request limits. |
 | `DEFAULT_TIMEOUT_S` / `MAX_TIMEOUT_S` | 60 / 300 | Job time limits. |
 | `MAX_ATTEMPTS` | 3 | Re-queues after worker crashes. |
@@ -214,7 +218,7 @@ Tests:
 - `crates/sandbox/tests/escape.rs`: hostile code. Each attack goal runs under every layer configuration.
 - `crates/sandbox/tests/functional.rs`: real jobs over real Parquet files.
 - `crates/service/tests/run.rs`: `boxd run` with the quant-demo profile: exact results, snapshot changes, profile isolation, rejections, cleanup.
-- `crates/service/tests/service.rs`: API + queue + workers + sandboxes, including queue races, crash recovery and retention. The queue's own race tests are in `crates/service/src/queue.rs`.
+- `crates/service/tests/service.rs`: API (v1 and v2: CLI and HTTP give identical exact results, restricted profiles, per-attempt pin checks, uploads of any format) + queue + workers + sandboxes, including queue races, crash recovery and retention. The queue's own race tests are in `crates/service/src/queue.rs`.
 - `runtime/tests/`: the SQL runner and the python-main launcher (pytest, run with `uv`).
 
 To grow the allow-list, run the workload with `minibox run --learn` and add the missing calls to `crates/sandbox/src/seccomp/table.rs`. Then regenerate `deploy/worker-seccomp.json`.

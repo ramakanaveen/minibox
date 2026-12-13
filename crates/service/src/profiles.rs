@@ -40,6 +40,15 @@ pub enum Adapter {
     PythonMain,
 }
 
+impl Adapter {
+    /// The job file the submitted script is stored as.
+    pub fn script_file(self) -> &'static str {
+        match self {
+            Adapter::PythonMain => "script.py",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
     pub name: String,

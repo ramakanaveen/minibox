@@ -25,7 +25,8 @@ metadata:
   name: minibox
   namespace: minibox
 stringData:
-  API_KEYS: "change-me-1,change-me-2"
+  # secret, or name:secret (named keys can be granted restricted profiles)
+  API_KEYS: "change-me-1,batch:change-me-2"
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -85,10 +86,21 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: [ALL] }
-          volumeMounts: [{ name: data, mountPath: /data }]
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            # Runtime profiles (docs/profiles.md): the same read-only mounts as the workers.
+            # - { name: profiles-config, mountPath: /etc/minibox, readOnly: true }
+            # - { name: profiles, mountPath: /opt/minibox-profiles, readOnly: true }
+            # - { name: snapshots, mountPath: /srv/minibox-snapshots, readOnly: true }
       volumes:
         - name: data
           persistentVolumeClaim: { claimName: minibox-data }
+        # - name: profiles-config
+        #   configMap: { name: minibox-profiles }      # key: profiles.toml
+        # - name: profiles
+        #   persistentVolumeClaim: { claimName: minibox-profiles, readOnly: true }
+        # - name: snapshots
+        #   persistentVolumeClaim: { claimName: minibox-snapshots, readOnly: true }
 ---
 apiVersion: v1
 kind: Service
@@ -141,6 +153,10 @@ spec:
             - { name: tmp, mountPath: /tmp }
             # NAS share for `share_path` inputs (set SHARE_ROOT=/share in the ConfigMap):
             # - { name: share, mountPath: /share, readOnly: true }
+            # Runtime profiles, read-only (the same as in the API):
+            # - { name: profiles-config, mountPath: /etc/minibox, readOnly: true }
+            # - { name: profiles, mountPath: /opt/minibox-profiles, readOnly: true }
+            # - { name: snapshots, mountPath: /srv/minibox-snapshots, readOnly: true }
       volumes:
         - name: data
           persistentVolumeClaim: { claimName: minibox-data }
@@ -148,6 +164,12 @@ spec:
           emptyDir: { medium: Memory, sizeLimit: 16Mi }
         # - name: share
         #   nfs: { server: nas.example.com, path: /exports/data, readOnly: true }
+        # - name: profiles-config
+        #   configMap: { name: minibox-profiles }
+        # - name: profiles
+        #   persistentVolumeClaim: { claimName: minibox-profiles, readOnly: true }
+        # - name: snapshots
+        #   persistentVolumeClaim: { claimName: minibox-snapshots, readOnly: true }
 ---
 # Workers need no network at all: they talk to nobody, only to the shared
 # volume (mounted by the node, not the pod). Jobs have no network either

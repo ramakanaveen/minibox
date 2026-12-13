@@ -1,6 +1,7 @@
 """End-to-end driver for deploy/e2e.sh (standard library only).
 
-Uploads a Parquet file, runs 50 mixed jobs in parallel, then kills the worker
+Uploads a Parquet file, runs 50 mixed jobs in parallel, runs profile jobs
+(v2) with exact numbers and format-neutral uploads, then kills the worker
 running a job and checks the job is re-queued and still completes."""
 
 import concurrent.futures as cf
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from decimal import Decimal
 
 API = os.environ["API"]
 KEY = os.environ["API_KEYS"]
@@ -24,6 +26,63 @@ def call(method, path, body=None, ctype="application/json"):
         req.add_header("Content-Type", ctype)
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.loads(r.read())
+
+
+def call_exact(method, path, body=None, ctype="application/json"):
+    """Like call, but numbers with a fraction parse as exact Decimals."""
+    req = urllib.request.Request(API + path, data=body, method=method)
+    req.add_header("Authorization", f"Bearer {KEY}")
+    if body is not None:
+        req.add_header("Content-Type", ctype)
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read(), parse_float=Decimal)
+
+
+CONVERT = (
+    "import QuantLib as qlib\n"
+    "def main(params):\n"
+    "    usd = params['notional'] * qlib.getCurve('EUR').getSpot('EURUSD')\n"
+    "    return {'usd': usd, 'n': params['n']}\n"
+)
+
+
+def profile_jobs():
+    print("== profile jobs (v2)")
+    names = [p["name"] for p in call("GET", "/v2/profiles")["profiles"]]
+    assert "quant-demo" in names, names
+    # Raw JSON body: neither number survives a float.
+    body = ('{"profile":"quant-demo","parameters":{"notional":1000000.50,"n":18446744073709551617},'
+            '"script":' + json.dumps(CONVERT) + "}").encode()
+    ids = [call("POST", "/v2/jobs", body)["job_id"] for _ in range(12)]
+    done = []
+    for job_id in ids:
+        end = time.time() + 180
+        while time.time() < end:
+            v = call_exact("GET", f"/v2/jobs/{job_id}?wait=20")
+            if v["status"] not in ("queued", "running"):
+                break
+        done.append(v)
+    bad = [v for v in done if v["status"] != "succeeded"
+           or v["result"] != {"usd": Decimal("1085000.542500"), "n": 2**64 + 1}]
+    for v in bad[:3]:
+        print("FAILED", v)
+    pins = {json.dumps(v["profile"], sort_keys=True, default=str) for v in done}
+    print(f"{len(done) - len(bad)}/{len(done)} profile jobs exact; one pinned revision: {len(pins) == 1}")
+    if bad or len(pins) != 1:
+        sys.exit(1)
+    # A CSV upload (not Parquet) read by an ordinary script that writes two files.
+    fid = call("POST", "/v2/files", b"id,amount\n1,10\n2,250\n", "text/csv")["file_id"]
+    script = ("import csv\ndef main(params):\n"
+              "    rows = list(csv.DictReader(open('/input/t.csv')))\n"
+              "    open('/work/a.txt', 'w').write('a')\n"
+              "    return sum(int(r['amount']) for r in rows)\n")
+    job = call("POST", "/v2/jobs", json.dumps({"profile": "quant-demo", "script": script,
+                                                "inputs": [{"file_id": fid, "name": "t.csv"}]}).encode())["job_id"]
+    v = call_exact("GET", f"/v2/jobs/{job}?wait=30")
+    if v["status"] != "succeeded" or v["result"] != 260 or len(v["outputs"]) != 2:
+        print("FAILED csv job", v)
+        sys.exit(1)
+    print("CSV upload through /v2/files: ok")
 
 
 def submit(kind, code, fid, **kw):
@@ -71,6 +130,8 @@ def main():
     print(f"{50 - len(bad)}/50 jobs correct in {time.time() - start:.1f}s across {len(workers)} workers")
     if bad:
         sys.exit(1)
+
+    profile_jobs()
 
     print("== kill the worker running a job")
     job = submit("shell", "sleep 5; echo survived", fid, timeout_s=60)

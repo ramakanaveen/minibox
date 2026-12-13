@@ -2,6 +2,9 @@
 //!
 //! ```text
 //! files/<sha256>.parquet        uploads, content-addressed (same file = same id);
+//! files/<sha256>.data           Parquet files (checked) as .parquet, anything else
+//!                               (CSV, JSON, ...; only via /v2/files) as .data, so the
+//!                               same bytes always land at the same path;
 //!                               mtime = last use, so unused uploads can expire
 //! pins/<sha256>/<job id>        a job that was accepted with this upload and hasn't
 //!                               finished: the upload is never deleted while pinned
@@ -63,12 +66,33 @@ impl Store {
         Ok(())
     }
 
-    pub fn file_path(&self, file_id: &str) -> Option<PathBuf> {
-        valid_file_id(file_id).then(|| self.root.join("files").join(format!("{file_id}.parquet")))
+    /// The stored object of upload `file_id` (`.data` if there is one, else `.parquet`).
+    fn object(root: &Path, file_id: &str) -> PathBuf {
+        let data = root.join("files").join(format!("{file_id}.data"));
+        if data.is_file() {
+            data
+        } else {
+            root.join("files").join(format!("{file_id}.parquet"))
+        }
     }
 
+    pub fn file_path(&self, file_id: &str) -> Option<PathBuf> {
+        valid_file_id(file_id).then(|| Self::object(&self.root, file_id))
+    }
+
+    /// Any upload (v2 jobs).
     pub fn file_exists(&self, file_id: &str) -> bool {
         self.file_path(file_id).is_some_and(|p| p.is_file())
+    }
+
+    /// A Parquet upload (the only kind v1 jobs read).
+    pub fn parquet_exists(&self, file_id: &str) -> bool {
+        valid_file_id(file_id)
+            && self
+                .root
+                .join("files")
+                .join(format!("{file_id}.parquet"))
+                .is_file()
     }
 
     pub fn job_dir(&self, id: &str) -> Option<PathBuf> {
@@ -115,7 +139,7 @@ impl Store {
                     return Ok(Some(id.clone()));
                 }
                 let found = Self::with_file_lock(&root, id, || {
-                    let file = root.join("files").join(format!("{id}.parquet"));
+                    let file = Self::object(&root, id);
                     if !file.is_file() {
                         return Ok(false);
                     }
@@ -162,12 +186,36 @@ impl Store {
         }
     }
 
-    /// Stream an upload to disk, hashing as we go. Returns (file_id, size).
-    pub async fn save_upload<S, E>(
+    /// Stream a Parquet upload (v1) to disk, hashing as we go. Returns (file_id, size).
+    pub async fn save_upload<S, E>(&self, body: S, max: u64) -> Result<(String, u64), UploadError>
+    where
+        S: Stream<Item = Result<bytes::Bytes, E>> + Unpin,
+        E: std::fmt::Display,
+    {
+        self.save(body, max, true)
+            .await
+            .map(|(id, size, _)| (id, size))
+    }
+
+    /// Stream any upload (v2: Parquet, CSV, JSON, ...). Returns (file_id, size, is_parquet).
+    pub async fn save_upload_any<S, E>(
+        &self,
+        body: S,
+        max: u64,
+    ) -> Result<(String, u64, bool), UploadError>
+    where
+        S: Stream<Item = Result<bytes::Bytes, E>> + Unpin,
+        E: std::fmt::Display,
+    {
+        self.save(body, max, false).await
+    }
+
+    async fn save<S, E>(
         &self,
         mut body: S,
         max: u64,
-    ) -> Result<(String, u64), UploadError>
+        require_parquet: bool,
+    ) -> Result<(String, u64, bool), UploadError>
     where
         S: Stream<Item = Result<bytes::Bytes, E>> + Unpin,
         E: std::fmt::Display,
@@ -197,20 +245,28 @@ impl Store {
                 hasher.update(&chunk);
                 f.write_all(&chunk).await.map_err(io)?;
             }
-            if size < 12 || head != PARQUET_MAGIC || tail != PARQUET_MAGIC {
+            let parquet = size >= 12 && head == PARQUET_MAGIC && tail == PARQUET_MAGIC;
+            if require_parquet && !parquet {
                 return Err(UploadError::NotParquet);
             }
             f.sync_all().await.map_err(io)?;
-            Ok(())
+            Ok(parquet)
         }
         .await;
         drop(f);
-        if let Err(e) = result {
-            let _ = tokio::fs::remove_file(&tmp).await;
-            return Err(e);
-        }
+        let parquet = match result {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(e);
+            }
+        };
         let id = hex::encode(hasher.finalize());
-        let dest = self.file_path(&id).expect("sha256 hex is a valid id");
+        // The content decides the path: the same bytes always get the same object.
+        let dest = self
+            .root
+            .join("files")
+            .join(format!("{id}.{}", if parquet { "parquet" } else { "data" }));
         // Publish under the file's lock, so a concurrent sweep can't delete the
         // upload between "it's already there" and "mark it used".
         let (root, fid) = (self.root.clone(), id.clone());
@@ -227,7 +283,7 @@ impl Store {
         .await
         .map_err(|e| UploadError::Io(e.to_string()))?;
         published.map_err(io)?;
-        Ok((id, size))
+        Ok((id, size, parquet))
     }
 
     /// Mark an upload as just used (sets its mtime to now), so it doesn't
@@ -246,11 +302,14 @@ impl Store {
         .unwrap_or(false)
     }
 
-    /// Write spec.json and the code file for a new job.
-    pub async fn create_job(&self, spec: &JobSpec, code: &str) -> Result<()> {
+    /// Write spec.json and the job files (code, parameters) for a new job.
+    pub async fn create_job(&self, spec: &JobSpec, files: &[(&str, &[u8])]) -> Result<()> {
         let dir = self.job_dir(&spec.id).context("bad job id")?;
         tokio::fs::create_dir_all(dir.join("job")).await?;
-        tokio::fs::write(dir.join("job").join(spec.kind.code_file()), code).await?;
+        for (name, data) in files {
+            anyhow::ensure!(minibox::valid_name(name), "bad job file name {name:?}");
+            tokio::fs::write(dir.join("job").join(name), data).await?;
+        }
         tokio::fs::write(dir.join("spec.json"), serde_json::to_vec_pretty(spec)?).await?;
         Ok(())
     }
@@ -328,7 +387,10 @@ impl Store {
             let Some(id) = file
                 .file_name()
                 .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_suffix(".parquet"))
+                .and_then(|n| {
+                    n.strip_suffix(".parquet")
+                        .or_else(|| n.strip_suffix(".data"))
+                })
                 .filter(|id| valid_file_id(id))
             else {
                 continue;
@@ -525,6 +587,72 @@ mod tests {
             .await
             .unwrap();
         id
+    }
+
+    #[tokio::test]
+    async fn uploads_of_any_format_share_one_content_addressed_store() {
+        let day = std::time::Duration::from_secs(86400);
+        let (s, dir) = tmp_store();
+        s.init().await.unwrap();
+        // CSV and JSON: only through the format-neutral path, stored as .data.
+        let (csv, size, parquet) = s
+            .save_upload_any(stream(vec![b"id,amount\n1,10\n"]), 1024)
+            .await
+            .unwrap();
+        assert_eq!((size, parquet), (15, false));
+        assert!(dir.join("files").join(format!("{csv}.data")).is_file());
+        assert!(
+            s.file_exists(&csv) && !s.parquet_exists(&csv),
+            "v1 jobs can't read it"
+        );
+        assert_eq!(
+            s.save_upload(stream(vec![b"id,amount\n1,10\n"]), 1024)
+                .await,
+            Err(UploadError::NotParquet),
+            "v1 uploads stay Parquet-only"
+        );
+        // Parquet through either path: one object, one id.
+        let (p1, _, parquet) = s
+            .save_upload_any(stream(vec![b"PAR1", b"both-paths", b"PAR1"]), 1024)
+            .await
+            .unwrap();
+        assert!(parquet);
+        let (p2, _) = s
+            .save_upload(stream(vec![b"PAR1both-pathsPAR1"]), 1024)
+            .await
+            .unwrap();
+        assert_eq!(p1, p2);
+        assert!(s.parquet_exists(&p1));
+        assert_eq!(
+            s.file_path(&p1).unwrap(),
+            dir.join("files").join(format!("{p1}.parquet"))
+        );
+        assert_eq!(
+            s.file_path(&csv).unwrap(),
+            dir.join("files").join(format!("{csv}.data"))
+        );
+        assert_eq!(
+            s.save_upload_any(stream(vec![b"x"; 3]), 2).await,
+            Err(UploadError::TooLarge)
+        );
+        // Pinning and expiry treat .data like .parquet.
+        let j = job(&s).await;
+        assert_eq!(
+            s.pin_inputs(&j, std::slice::from_ref(&csv)).await.unwrap(),
+            Ok(())
+        );
+        age(&s.file_path(&csv).unwrap(), 30);
+        age(&s.file_path(&p1).unwrap(), 30);
+        assert_eq!(
+            s.sweep(day, Some(7 * day)).await,
+            1,
+            "only the unpinned Parquet"
+        );
+        assert!(s.file_exists(&csv), "pinned");
+        s.unpin_inputs(&j, std::slice::from_ref(&csv)).await;
+        assert_eq!(s.sweep(day, Some(7 * day)).await, 1);
+        assert!(!s.file_exists(&csv), "unused .data uploads expire too");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[tokio::test]

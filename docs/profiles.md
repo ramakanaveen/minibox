@@ -5,12 +5,17 @@ A **profile** is an administrator-approved environment for scripts. It bundles:
 - the adapter that starts scripts in that directory;
 - the read-only datasets scripts may read.
 
-`boxd run` runs one script with a profile on the local machine. It needs no API, worker, queue or `DATA_DIR`. This is section 1 of [script-execution.md](script-execution.md). The HTTP API and the worker will use the same execution code later (sections 3 and 4).
+There are two ways to run a script with a profile, and both go through the same execution code (`exec.rs`):
+- **`boxd run`** runs one script on the local machine. It needs no API, worker, queue or `DATA_DIR`.
+- **The HTTP API** (`POST /v2/jobs`, [api.md](api.md#v2-profile-jobs)) queues the script for the workers.
+
+The same script and parameters give byte-for-byte the same `result` either way.
 
 ## Contents
 
 - [Quick start: the quant demo](#quick-start-the-quant-demo)
 - [`boxd run`](#boxd-run)
+- [Over HTTP](#over-http)
 - [The python-main adapter](#the-python-main-adapter)
 - [Exact numbers](#exact-numbers)
 - [Configuring profiles](#configuring-profiles)
@@ -102,6 +107,33 @@ boxd run --profile NAME --script FILE [OPTIONS]
 - **Environment variables** are the same as for the service ([README](../README.md#configuration-environment-variables)): `PROFILES_FILE`, `MINIBOX_BIN`, `DEFAULT_TIMEOUT_S`, `MAX_TIMEOUT_S`, `MAX_CODE_KB`, `SANDBOX_*_MB`, `REQUIRED_LAYERS`. `DATA_DIR` isn't used.
 
 `boxd run` is for the local operator. It can read any local path the operator names, and it can use restricted profiles.
+
+## Over HTTP
+
+The API and the workers both read `PROFILES_FILE` at start-up; restart them to pick up changes. Mount the profiles file, the environments and the snapshots **read-only into both**: the API pins the revision and snapshots at admission, and the workers check them again before every attempt.
+
+```sh
+curl -H "Authorization: Bearer $KEY" localhost:8080/v2/profiles
+JOB=$(curl -s -H "Authorization: Bearer $KEY" localhost:8080/v2/jobs -d '{
+  "profile": "quant-demo",
+  "parameters": {"notional": 1000000.50},
+  "script": "import QuantLib as qlib\ndef main(params):\n    return params[\"notional\"] * qlib.getCurve(\"EUR\").getSpot(\"EURUSD\")"
+}' | jq -r .job_id)
+curl -s -H "Authorization: Bearer $KEY" "localhost:8080/v2/jobs/$JOB?wait=30"   # "result":1085000.542500
+```
+
+(`jq` rounds big numbers when it prints them; read `result` from the raw response, or use `examples/minibox_client.py`, which keeps every digit.)
+
+**Restricted profiles.** Set `restricted = true` and `allowed_keys = ["batch", …]`. Then only those *named* API keys can see and use the profile, where `API_KEYS` contains entries such as `batch:<secret>`:
+- other keys get `403`;
+- unnamed keys get `403`;
+- every caller gets `403` while authentication is off.
+
+`boxd run` is the local operator and may use any profile.
+
+Restriction controls **who may run** with a profile's libraries and data. It doesn't hide them from the scripts that do run: a script can read every library and dataset it is given.
+
+**Uploads of any format.** Upload CSV, JSON, Parquet or anything else with `POST /v2/files`, then name each upload in the job (`"inputs": [{"file_id": "…", "name": "trades.csv"}]`). The script reads it at `/input/trades.csv`. Share inputs (`{"share_path": "…"}`, beneath `SHARE_ROOT`) work too.
 
 ## The python-main adapter
 
@@ -269,6 +301,8 @@ Both are checked again right before the run starts, and the run is refused if an
 - `profile revision unavailable`: the profile's version, lockfile or manifest changed, or the build never finished;
 - `dataset snapshot unavailable`: a dataset changed or disappeared.
 
-When the worker runs profile jobs (section 3), it will check them before every attempt, so a retry never silently uses different libraries or data.
+HTTP jobs follow the same rules:
+- **The API** records the pins at admission. The job's status shows them under `profile`.
+- **Workers** check the pins again before every attempt, including retries after a crash. A retry never silently uses different libraries or data: a job whose snapshot changed while it was queued ends with `dataset snapshot unavailable`, while jobs admitted after the change use the new snapshot.
 
-Dataset hashes can be cached in `DATA_DIR/cache/datasets/`, keyed by path, size, mtime and inode. `boxd run` doesn't use the cache: it hashes the files on every run.
+The API and workers cache dataset hashes in `DATA_DIR/cache/datasets/`, keyed by path, size, mtime and inode, so large snapshots aren't rehashed for every job. `boxd run` doesn't use the cache: it hashes the files on every run.

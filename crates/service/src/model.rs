@@ -89,11 +89,39 @@ impl InputSpec {
     }
 }
 
+/// `POST /v2/jobs`: a script for a profile. The profile selects the adapter,
+/// environment and datasets; callers never name interpreters or host paths.
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitV2 {
+    pub profile: String,
+    /// Kept as the caller's exact JSON text, so no number is ever rounded.
+    #[serde(default)]
+    pub parameters: Option<Box<serde_json::value::RawValue>>,
+    pub script: String,
+    #[serde(default)]
+    pub inputs: Vec<InputRequest>,
+    #[serde(default)]
+    pub limits: LimitsV2,
+}
+
+#[derive(Deserialize, Debug, Default)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsV2 {
+    pub timeout_s: Option<u64>,
+}
+
 /// A validated job, stored as jobs/<id>/spec.json.
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct JobSpec {
     pub id: String,
-    pub kind: Kind,
+    /// v1 jobs (always set in specs written before profiles existed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    /// Profile jobs: the revision, build manifest and dataset snapshots they
+    /// were admitted with; every attempt checks them again before running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<crate::profiles::Resolved>,
     pub inputs: Vec<InputSpec>,
     pub timeout_s: u64,
     pub created_at: u64,
@@ -203,24 +231,27 @@ fn check_sql_views(inputs: &[InputSpec]) -> Result<(), String> {
     Ok(())
 }
 
+/// The code or script: non-empty text within MAX_CODE_KB.
+pub fn validate_code(code: &str, what: &str, s: &Settings) -> Result<(), String> {
+    if code.trim().is_empty() {
+        return Err(format!("{what} is empty"));
+    }
+    if code.len() > s.max_code_bytes {
+        return Err(format!("{what} is larger than {} bytes", s.max_code_bytes));
+    }
+    if code.contains('\0') {
+        return Err(format!("{what} contains a NUL byte"));
+    }
+    Ok(())
+}
+
 /// Check a submission and turn it into the inputs list and timeout.
 pub fn validate(
     req: &SubmitRequest,
     s: &Settings,
     file_exists: impl Fn(&str) -> bool,
 ) -> Result<(Vec<InputSpec>, u64), String> {
-    if req.code.trim().is_empty() {
-        return Err("code is empty".into());
-    }
-    if req.code.len() > s.max_code_bytes {
-        return Err(format!("code is larger than {} bytes", s.max_code_bytes));
-    }
-    if req.code.contains('\0') {
-        return Err("code contains a NUL byte".into());
-    }
-    if req.inputs.len() > s.max_inputs {
-        return Err(format!("at most {} inputs", s.max_inputs));
-    }
+    validate_code(&req.code, "code", s)?;
     let timeout = req.timeout_s.unwrap_or(s.default_timeout_s);
     if timeout == 0 || timeout > s.max_timeout_s {
         return Err(format!(
@@ -228,9 +259,27 @@ pub fn validate(
             s.max_timeout_s
         ));
     }
+    let out = validate_inputs(&req.inputs, s, file_exists, true)?;
+    if req.kind == Kind::Sql {
+        check_sql_views(&out)?;
+    }
+    Ok((out, timeout))
+}
 
+/// Check named inputs. v1 (`default_names`) names unnamed uploads
+/// data.parquet, data_1.parquet, ...; v2 requires a name for every upload
+/// (it may be any format), and share inputs default to their file name.
+pub fn validate_inputs(
+    inputs: &[InputRequest],
+    s: &Settings,
+    file_exists: impl Fn(&str) -> bool,
+    default_names: bool,
+) -> Result<Vec<InputSpec>, String> {
+    if inputs.len() > s.max_inputs {
+        return Err(format!("at most {} inputs", s.max_inputs));
+    }
     let mut out: Vec<InputSpec> = Vec::new();
-    for (i, input) in req.inputs.iter().enumerate() {
+    for (i, input) in inputs.iter().enumerate() {
         let default_name = if i == 0 {
             "data.parquet".to_string()
         } else {
@@ -244,9 +293,18 @@ pub fn validate(
                 if !file_exists(file_id) {
                     return Err(format!("inputs[{i}]: unknown file_id {file_id}"));
                 }
+                let name = match name {
+                    Some(n) => n.clone(),
+                    None if default_names => default_name,
+                    None => {
+                        return Err(format!(
+                            "inputs[{i}]: name is required (e.g. \"trades.csv\")"
+                        ))
+                    }
+                };
                 InputSpec::File {
                     file_id: file_id.clone(),
-                    name: name.clone().unwrap_or(default_name),
+                    name,
                 }
             }
             InputRequest::Share { share_path, name } => {
@@ -281,10 +339,7 @@ pub fn validate(
         }
         out.push(spec);
     }
-    if req.kind == Kind::Sql {
-        check_sql_views(&out)?;
-    }
-    Ok((out, timeout))
+    Ok(out)
 }
 
 #[cfg(test)]

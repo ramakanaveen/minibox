@@ -66,6 +66,7 @@ pub fn build_args(
     out: &std::path::Path,
 ) -> Result<Vec<String>> {
     let dir = store.job_dir(&spec.id).context("bad job id")?;
+    let kind = spec.kind.context("not a v1 job (no kind)")?;
     let mut a: Vec<String> = vec!["run".into(), "--json".into()];
     let mut push = |k: &str, v: String| {
         a.push(k.into());
@@ -83,8 +84,8 @@ pub fn build_args(
         "--job",
         format!(
             "{}={}",
-            spec.kind.code_file(),
-            dir.join("job").join(spec.kind.code_file()).display()
+            kind.code_file(),
+            dir.join("job").join(kind.code_file()).display()
         ),
     );
     if spec
@@ -108,8 +109,8 @@ pub fn build_args(
         }
     }
     a.push("--".into());
-    a.extend(spec.kind.command());
-    if spec.kind == crate::model::Kind::Sql {
+    a.extend(kind.command());
+    if kind == crate::model::Kind::Sql {
         // The runner needs the inputs in submission order: the first one is `data`.
         a.extend(spec.inputs.iter().map(|i| i.name().to_string()));
     }
@@ -228,7 +229,8 @@ mod tests {
         let fid = "a".repeat(64);
         let mut spec = JobSpec {
             id: id.clone(),
-            kind: Kind::Sql,
+            kind: Some(Kind::Sql),
+            profile: None,
             inputs: vec![InputSpec::File {
                 file_id: fid.clone(),
                 name: "data.parquet".into(),
@@ -272,7 +274,7 @@ mod tests {
             "SQL inputs are passed in submission order: {a}"
         );
 
-        spec.kind = Kind::Python;
+        spec.kind = Some(Kind::Python);
         let a = build_args(&s, &store, &spec, out).unwrap().join(" ");
         assert!(
             a.ends_with("-- python -I -B /job/main.py"),

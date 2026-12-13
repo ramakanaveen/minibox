@@ -61,10 +61,12 @@ async fn env_with(with_worker: bool, tweak: impl FnOnce(&mut Settings)) -> Env {
     let store = Store::new(dir.clone());
     store.init().await.unwrap();
     let queue = Queue::open(&dir, settings.job_ttl_s).unwrap();
+    let profiles = boxd::profiles::Profiles::load(&settings.profiles_file, Some(&dir)).unwrap();
     let app = router(Arc::new(AppState {
         settings: settings.clone(),
         store,
         queue: queue.clone(),
+        profiles: Arc::new(profiles),
     }));
     let (stop, rx) = watch::channel(false);
     if with_worker {
@@ -72,7 +74,7 @@ async fn env_with(with_worker: bool, tweak: impl FnOnce(&mut Settings)) -> Env {
         w.preflight().await.expect("sandbox preflight");
         tokio::spawn(w.run(rx));
     }
-    let key = settings.api_keys.first().cloned();
+    let key = settings.api_keys.first().map(|k| k.secret.clone());
     Env {
         app,
         queue,
@@ -861,4 +863,494 @@ async fn accepted_inputs_survive_a_long_queue_wait() {
             .await,
         1
     );
+}
+
+// ---- v2: profile jobs over HTTP (same execution path as `boxd run`) ----
+
+const QUANT_ENV: &str = "/opt/minibox-profiles/quant-demo/1";
+
+/// A profiles file and snapshot outside DATA_DIR (removed on drop).
+struct ProfileFiles {
+    dir: PathBuf,
+}
+
+impl Drop for ProfileFiles {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl ProfileFiles {
+    /// quant-demo with the EURUSD snapshot `rate`; `extra` goes into its table.
+    fn new(rate: &str, extra: &str) -> ProfileFiles {
+        let dir = std::env::temp_dir().join(format!("boxd-profiles-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = ProfileFiles { dir };
+        p.set_rate(rate);
+        std::fs::write(
+            p.file(),
+            format!(
+                "[profiles.quant-demo]\nversion = \"1\"\nadapter = \"python-main\"\n\
+                 environment = \"{QUANT_ENV}\"\ntimeout_s = 30\nmax_timeout_s = 60\n{extra}\n\
+                 [profiles.quant-demo.datasets]\n\"market.json\" = \"{}\"\n",
+                p.dir.join("market.json").display()
+            ),
+        )
+        .unwrap();
+        p
+    }
+    fn file(&self) -> PathBuf {
+        self.dir.join("profiles.toml")
+    }
+    fn set_rate(&self, rate: &str) {
+        std::fs::write(
+            self.dir.join("market.json"),
+            format!(r#"{{"EUR":{{"EURUSD":"{rate}"}}}}"#),
+        )
+        .unwrap();
+    }
+}
+
+impl Env {
+    async fn call_as(
+        &self,
+        key: Option<&str>,
+        method: &str,
+        uri: &str,
+        body: String,
+    ) -> (StatusCode, Vec<u8>) {
+        let mut req = Request::builder().method(method).uri(uri);
+        if let Some(k) = key {
+            req = req.header("authorization", format!("Bearer {k}"));
+        }
+        let resp = self
+            .app
+            .clone()
+            .oneshot(req.body(Body::from(body)).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        (
+            status,
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+    }
+
+    /// POST /v2/jobs with a raw body (raw, so test numbers aren't rounded on the way in).
+    async fn submit_v2(&self, body: &str) -> (StatusCode, Value) {
+        let (s, b) = self
+            .call_as(self.key.as_deref(), "POST", "/v2/jobs", body.to_string())
+            .await;
+        (
+            s,
+            serde_json::from_slice(&b)
+                .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&b) })),
+        )
+    }
+
+    /// Wait for a v2 job; returns its status as raw text.
+    async fn wait_v2(&self, id: &str) -> String {
+        for _ in 0..6 {
+            let (s, b) = self
+                .call("GET", &format!("/v2/jobs/{id}?wait=10"), Body::empty())
+                .await;
+            let text = String::from_utf8(b).unwrap();
+            assert_eq!(s, StatusCode::OK, "{text}");
+            let v: Value = serde_json::from_str(&text).unwrap();
+            if !matches!(v["status"].as_str(), Some("queued" | "running")) {
+                return text;
+            }
+        }
+        panic!("job {id} did not finish");
+    }
+
+    async fn start_worker(&self) {
+        let w = Arc::new(Worker::new(self.settings.clone()).await.unwrap());
+        w.preflight().await.expect("sandbox preflight");
+        tokio::spawn(w.run(self.stop.subscribe()));
+    }
+
+    fn job_dirs(&self) -> usize {
+        std::fs::read_dir(self.dir.join("jobs")).unwrap().count()
+    }
+}
+
+fn v2_job(params: &str, script: &str, extra: &str) -> String {
+    format!(
+        r#"{{"profile":"quant-demo","parameters":{params},"script":{}{extra}}}"#,
+        serde_json::to_string(script).unwrap()
+    )
+}
+
+/// The value of `"result"` in a report or status, as raw text.
+fn raw_result(text: &str) -> &str {
+    let v: Value = serde_json::from_str(text).unwrap();
+    assert!(v.get("result").is_some(), "no result in {text}");
+    let compact = text.find("\"result\":").map(|i| i + 9);
+    let start = compact.unwrap();
+    let rest = text[start..].trim_start();
+    // The result is a JSON value written verbatim: find where it ends.
+    use serde::Deserialize;
+    let mut de = serde_json::Deserializer::from_str(rest);
+    let raw = Box::<serde_json::value::RawValue>::deserialize(&mut de).unwrap();
+    &rest[..raw.get().len()]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_and_http_give_identical_exact_results() {
+    let pf = ProfileFiles::new("1.0850", "");
+    let file = pf.file();
+    let e = env_with(true, |s| s.profiles_file = file).await;
+    let script = "import QuantLib as qlib\n\
+                  def main(params):\n    \
+                  usd = params['notional'] * qlib.getCurve('EUR').getSpot('EURUSD')\n    \
+                  return {'usd': usd, 'as_text': str(usd), 'n': params['n']}\n";
+    // Neither 1000000.50 * 1.0850 nor 2**64 + 1 survives a float.
+    let params = r#"{"notional": 1000000.50, "n": 18446744073709551617}"#;
+    let expected = r#"{"usd":1085000.542500,"as_text":"1085000.542500","n":18446744073709551617}"#;
+
+    let (s, v) = e.submit_v2(&v2_job(params, script, "")).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let http = e.wait_v2(v["job_id"].as_str().unwrap()).await;
+    let hv: Value = serde_json::from_str(&http).unwrap();
+    assert_eq!(hv["status"], "succeeded", "{http}");
+    assert_eq!(raw_result(&http), expected, "{http}");
+
+    std::fs::write(pf.dir.join("script.py"), script).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_boxd"))
+        .args(["run", "--profile", "quant-demo", "--script"])
+        .arg(pf.dir.join("script.py"))
+        .args(["--params", params])
+        .env("PROFILES_FILE", pf.file())
+        .env("MINIBOX_BIN", minibox_bin())
+        .output()
+        .unwrap();
+    let cli = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{cli}");
+    assert_eq!(
+        raw_result(&cli),
+        expected,
+        "the same digits through either interface"
+    );
+    let cv: Value = serde_json::from_str(&cli).unwrap();
+    assert_eq!(
+        hv["profile"], cv["profile"],
+        "the same revision, manifest and snapshot"
+    );
+    assert_eq!(hv["logs"], cv["logs"]);
+
+    // The example from the brief, verbatim.
+    let (s, v) = e
+        .submit_v2(r#"{"profile":"quant-demo","parameters":{"notional":1000000},"script":"import QuantLib as qlib\ndef main(params):\n    return str(params['notional'] * qlib.getCurve('EUR').getSpot('EURUSD'))"}"#)
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let http = e.wait_v2(v["job_id"].as_str().unwrap()).await;
+    assert_eq!(raw_result(&http), r#""1085000.0000""#, "{http}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restricted_profiles_and_rejections_leave_nothing_behind() {
+    let pf = ProfileFiles::new("1.0850", "restricted = true\nallowed_keys = [\"batch\"]");
+    let file = pf.file();
+    let e = env_with(false, |s| {
+        s.profiles_file = file;
+        s.api_keys = vec![
+            "batch:s-batch".into(),
+            "other:s-other".into(),
+            "s-plain".into(),
+        ];
+    })
+    .await;
+    let ok = v2_job("{}", "def main(params):\n    return 1\n", "");
+    for (key, want) in [
+        (Some("s-other"), StatusCode::FORBIDDEN),
+        (Some("s-plain"), StatusCode::FORBIDDEN),
+        (None, StatusCode::UNAUTHORIZED),
+        (Some("s-batch"), StatusCode::ACCEPTED),
+    ] {
+        let (s, b) = e.call_as(key, "POST", "/v2/jobs", ok.clone()).await;
+        assert_eq!(s, want, "{key:?}: {}", String::from_utf8_lossy(&b));
+    }
+    // Callers only see the profiles they may use, and never host paths.
+    let (_, b) = e
+        .call_as(Some("s-other"), "GET", "/v2/profiles", String::new())
+        .await;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&b).unwrap()["profiles"],
+        json!([])
+    );
+    let (_, b) = e
+        .call_as(Some("s-batch"), "GET", "/v2/profiles", String::new())
+        .await;
+    let listed = String::from_utf8(b).unwrap();
+    assert!(
+        listed.contains("\"market.json\"")
+            && !listed.contains("/opt/")
+            && !listed.contains(&pf.dir.display().to_string()),
+        "{listed}"
+    );
+
+    let big = format!(r#"{{"x":"{}"}}"#, "y".repeat(70_000));
+    let fid = "a".repeat(64);
+    for (body, want) in [
+        (ok.replace("quant-demo", "nope"), "unknown profile"),
+        (v2_job("[1]", "def main(p): pass", ""), "JSON object"),
+        (v2_job(&big, "def main(p): pass", ""), "limit"),
+        (
+            v2_job(r#"{"n": 1e400}"#, "def main(p): pass", ""),
+            "too large",
+        ),
+        (v2_job("{}", "", ""), "script is empty"),
+        (
+            v2_job("{}", "def main(p): pass", r#","limits":{"timeout_s":61}"#),
+            "limit of 60s",
+        ),
+        (
+            v2_job(
+                "{}",
+                "def main(p): pass",
+                &format!(r#","inputs":[{{"file_id":"{fid}"}}]"#),
+            ),
+            "unknown file_id",
+        ),
+        (
+            v2_job("{}", "def main(p): pass", r#","interpreter":"/bin/sh""#),
+            "unknown field",
+        ),
+    ] {
+        let (s, b) = e
+            .call_as(Some("s-batch"), "POST", "/v2/jobs", body.clone())
+            .await;
+        let text = String::from_utf8_lossy(&b);
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{body}: {text}");
+        assert!(text.contains(want), "want {want:?}: {text}");
+    }
+    // A name clash with the profile's dataset, and an input without a name.
+    let (s, csv) = e
+        .call_as(Some("s-batch"), "POST", "/v2/files", "a,b\n1,2\n".into())
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let csv = serde_json::from_slice::<Value>(&csv).unwrap()["file_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for (inputs, want) in [
+        (
+            format!(r#"[{{"file_id":"{csv}","name":"market.json"}}]"#),
+            "already used by a dataset",
+        ),
+        (format!(r#"[{{"file_id":"{csv}"}}]"#), "name is required"),
+    ] {
+        let body = v2_job("{}", "def main(p): pass", &format!(r#","inputs":{inputs}"#));
+        let (s, b) = e.call_as(Some("s-batch"), "POST", "/v2/jobs", body).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(String::from_utf8_lossy(&b).contains(want));
+    }
+    // Only the one accepted job exists: no job directories, pins or queue entries from refusals.
+    assert_eq!(e.queue.depth().await.unwrap(), 1);
+    assert_eq!(e.job_dirs(), 1);
+    assert_eq!(std::fs::read_dir(e.dir.join("pins")).unwrap().count(), 0);
+
+    // With authentication off, restricted profiles are never available.
+    let pf2 = ProfileFiles::new("1.0850", "restricted = true\nallowed_keys = [\"batch\"]");
+    let file2 = pf2.file();
+    let open = env_with(false, |s| s.profiles_file = file2).await;
+    let (s, _) = open.submit_v2(&ok).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_jobs_keep_the_snapshot_they_were_admitted_with() {
+    let pf = ProfileFiles::new("1.0850", "");
+    let file = pf.file();
+    let e = env_with(false, |s| s.profiles_file = file).await;
+    let convert = "import QuantLib as qlib\ndef main(params):\n    return str(params['notional'] * qlib.getCurve('EUR').getSpot('EURUSD'))\n";
+    let job = v2_job(r#"{"notional": 1000000}"#, convert, "");
+    let (s, a) = e.submit_v2(&job).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{a}");
+    // The snapshot changes while the first job waits; a second job is admitted with the new one.
+    pf.set_rate("1.2000");
+    let (s, b) = e.submit_v2(&job).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{b}");
+    e.start_worker().await;
+
+    let first = e.wait_v2(a["job_id"].as_str().unwrap()).await;
+    let fv: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(
+        fv["status"], "error",
+        "never silently run against another snapshot: {first}"
+    );
+    assert!(
+        fv["error"]
+            .as_str()
+            .unwrap()
+            .contains("dataset snapshot unavailable"),
+        "{first}"
+    );
+    let second = e.wait_v2(b["job_id"].as_str().unwrap()).await;
+    assert_eq!(raw_result(&second), r#""1200000.0000""#, "{second}");
+    let sv: Value = serde_json::from_str(&second).unwrap();
+    assert_ne!(
+        fv["profile"]["datasets"], sv["profile"]["datasets"],
+        "each records its own snapshot"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_of_any_format_feed_ordinary_scripts() {
+    let pf = ProfileFiles::new("1.0850", "");
+    let file = pf.file();
+    let e = env_with(true, |s| s.profiles_file = file).await;
+    let er = &e;
+    let upload = move |body: Vec<u8>| async move {
+        let (s, b) = er
+            .call_as(
+                None,
+                "POST",
+                "/v2/files",
+                String::from_utf8_lossy(&body).into_owned(),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED);
+        serde_json::from_slice::<Value>(&b).unwrap()
+    };
+    let csv = upload(b"id,amount\n1,10\n2,250\n3,40\n".to_vec()).await;
+    let limits = upload(br#"{"min": 40}"#.to_vec()).await;
+    assert_eq!(
+        (csv["parquet"].as_bool(), limits["parquet"].as_bool()),
+        (Some(false), Some(false))
+    );
+    // Parquet through /v2/files: the same object (and id) as through /v1/files.
+    let pq = parquet(&e.dir.join("src"), "sales.parquet", 1000);
+    let (s, b) = e
+        .call("POST", "/v2/files", Body::from(std::fs::read(&pq).unwrap()))
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let pq2: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(pq2["parquet"], true);
+    assert_eq!(pq2["file_id"].as_str().unwrap(), e.upload(&pq).await);
+    // v1 jobs still read Parquet only.
+    let (s, v) = e
+        .submit(
+            json!({"kind": "python", "code": "print(1)", "inputs": [{"file_id": csv["file_id"]}]}),
+        )
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+
+    let script = r#"
+import csv, json, os
+def main(params):
+    rows = list(csv.DictReader(open("/input/trades.csv")))
+    limit = json.load(open("/input/limits.json"))["min"]
+    big = [r for r in rows if int(r["amount"]) >= limit]
+    with open("/input/sales.parquet", "rb") as f:
+        magic = f.read(4).decode()
+    os.makedirs("/work/out", exist_ok=True)
+    with open("/work/out/big.csv", "w") as f:
+        f.write("id,amount\n" + "".join(f"{r['id']},{r['amount']}\n" for r in big))
+    open("/work/summary.txt", "w").write(f"{len(rows)} rows, {len(big)} big\n")
+    print("done")
+    return {"rows": len(rows), "big": len(big), "parquet_magic": magic}
+"#;
+    let inputs = format!(
+        r#","inputs":[{{"file_id":"{}","name":"trades.csv"}},{{"file_id":"{}","name":"limits.json"}},{{"file_id":"{}","name":"sales.parquet"}}]"#,
+        csv["file_id"].as_str().unwrap(),
+        limits["file_id"].as_str().unwrap(),
+        pq2["file_id"].as_str().unwrap()
+    );
+    let (s, v) = e.submit_v2(&v2_job("{}", script, &inputs)).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let id = v["job_id"].as_str().unwrap().to_string();
+    let text = e.wait_v2(&id).await;
+    let st: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(st["status"], "succeeded", "{text}");
+    assert_eq!(
+        st["result"],
+        json!({"rows": 3, "big": 2, "parquet_magic": "PAR1"})
+    );
+    assert_eq!(st["logs"]["stdout"], "done\n");
+    let mut files: Vec<&str> = st["outputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["path"].as_str().unwrap())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["out/big.csv", "result.json", "summary.txt"]);
+    let (s, b) = e
+        .call(
+            "GET",
+            &format!("/v2/jobs/{id}/files/out/big.csv"),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(
+        (s, String::from_utf8(b).unwrap().as_str()),
+        (StatusCode::OK, "id,amount\n2,250\n3,40\n")
+    );
+    assert_eq!(
+        std::fs::read_dir(e.dir.join("pins"))
+            .unwrap()
+            .flatten()
+            .flat_map(|d| std::fs::read_dir(d.path()).unwrap())
+            .count(),
+        0,
+        "pins released"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v1_results_keep_every_digit() {
+    let e = env().await;
+    let exact = r#"{"n": 18446744073709551617, "d": 0.1000000000000000000000001}"#;
+    let code = format!("open('/work/result.json', 'w').write({exact:?})");
+    let (s, v) = e.submit(json!({"kind": "python", "code": code})).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let id = v["job_id"].as_str().unwrap();
+    e.wait(id).await;
+    let (_, b) = e
+        .call("GET", &format!("/v1/jobs/{id}"), Body::empty())
+        .await;
+    let text = String::from_utf8(b).unwrap();
+    assert!(
+        text.contains(&format!("\"result\":{exact}")),
+        "v1 used to round these: {text}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_jobs_read_share_inputs() {
+    let pf = ProfileFiles::new("1.0850", "");
+    std::fs::create_dir_all(pf.dir.join("share/team")).unwrap();
+    std::fs::write(pf.dir.join("share/team/notional.txt"), "1000000\n").unwrap();
+    let (file, root) = (pf.file(), pf.dir.join("share"));
+    let e = env_with(true, |s| {
+        s.profiles_file = file;
+        s.share_root = Some(root);
+    })
+    .await;
+    let script = "import QuantLib as qlib\ndef main(params):\n    n = int(open('/input/notional.txt').read())\n    return str(n * qlib.getCurve('EUR').getSpot('EURUSD'))\n";
+    let (s, v) = e
+        .submit_v2(&v2_job(
+            "{}",
+            script,
+            r#","inputs":[{"share_path":"team/notional.txt"}]"#,
+        ))
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let text = e.wait_v2(v["job_id"].as_str().unwrap()).await;
+    assert_eq!(raw_result(&text), r#""1085000.0000""#, "{text}");
+    let (s, v) = e
+        .submit_v2(&v2_job(
+            "{}",
+            script,
+            r#","inputs":[{"share_path":"../etc/passwd"}]"#,
+        ))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
 }

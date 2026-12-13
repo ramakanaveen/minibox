@@ -6,6 +6,13 @@
     job = mb.run("sql", "select sum(amount) as total from data", [fid])
     print(job["status"], job["result"])
 
+    # v2: a script for an administrator-approved profile (docs/profiles.md).
+    # Numbers are exact both ways: pass Decimals, get Decimals back.
+    from decimal import Decimal
+    job = mb.run_profile("quant-demo", open("convert.py").read(),
+                         parameters={"notional": Decimal("1000000.50")})
+    print(job["status"], job["result"])
+
 Run this file directly for a smoke test against a running deployment:
 
     python3 examples/minibox_client.py http://localhost:8080 KEY some.parquet
@@ -14,12 +21,34 @@ Run this file directly for a smoke test against a running deployment:
 from __future__ import annotations
 
 import json
+import math
 import sys
 import time
 import urllib.error
 import urllib.request
+from decimal import Decimal
 
 FINISHED = {"succeeded", "failed", "timeout", "error"}
+
+
+def dumps_exact(value) -> str:
+    """JSON with Decimals written exactly (json.dumps can't), ints at any size."""
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"{value!r} is not a JSON number")
+        return str(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{value!r} is not a JSON number")
+    if isinstance(value, dict):
+        return "{" + ",".join(json.dumps(str(k)) + ":" + dumps_exact(v) for k, v in value.items()) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(dumps_exact(v) for v in value) + "]"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def loads_exact(raw: bytes):
+    """Parse a response keeping every digit: fractions become Decimals."""
+    return json.loads(raw, parse_float=Decimal)
 
 
 class MiniboxError(Exception):
@@ -86,6 +115,49 @@ class Minibox:
         """Fetch a file the job wrote to /work."""
         return self._call("GET", f"/v1/jobs/{job_id}/files/{path}")
 
+    # ---- v2: profiles, any file format, exact numbers ----
+
+    def upload_file(self, path: str) -> str:
+        """Upload any file (Parquet, CSV, JSON, ...); returns its file_id."""
+        with open(path, "rb") as f:
+            out = self._call("POST", "/v2/files", f.read(), "application/octet-stream")
+        return json.loads(out)["file_id"]
+
+    def profiles(self) -> list[dict]:
+        """The profiles this key may use (name, version, imports, datasets, timeouts)."""
+        return json.loads(self._call("GET", "/v2/profiles"))["profiles"]
+
+    def submit_profile(self, profile: str, script: str, parameters=None, inputs=None,
+                       timeout_s: int | None = None) -> str:
+        """Queue a script for `profile`; returns its job_id. `inputs` maps a name
+        under /input to a file_id (upload_file) or {"share_path": ...}."""
+        body = {"profile": profile, "script": script, "parameters": parameters or {}}
+        if inputs:
+            body["inputs"] = [
+                {"name": n, **(v if isinstance(v, dict) else {"file_id": v})} for n, v in inputs.items()
+            ]
+        if timeout_s is not None:
+            body["limits"] = {"timeout_s": timeout_s}
+        return json.loads(self._call("POST", "/v2/jobs", dumps_exact(body).encode()))["job_id"]
+
+    def wait_profile(self, job_id: str, limit_s: float = 600) -> dict:
+        """Long-poll a v2 job; numbers in the result come back exact (Decimal / int)."""
+        end = time.monotonic() + limit_s
+        while True:
+            job = loads_exact(self._call("GET", f"/v2/jobs/{job_id}?wait=30"))
+            if job["status"] in FINISHED:
+                return job
+            if time.monotonic() > end:
+                raise TimeoutError(f"job {job_id} still {job['status']} after {limit_s}s")
+
+    def run_profile(self, profile: str, script: str, parameters=None, inputs=None,
+                    timeout_s: int | None = None) -> dict:
+        """Submit a profile job and wait."""
+        return self.wait_profile(self.submit_profile(profile, script, parameters, inputs, timeout_s))
+
+    def download_v2(self, job_id: str, path: str) -> bytes:
+        return self._call("GET", f"/v2/jobs/{job_id}/files/{path}")
+
 
 if __name__ == "__main__":
     url, key, parquet = sys.argv[1:4]
@@ -103,4 +175,10 @@ if __name__ == "__main__":
         raise AssertionError("expected a 400")
     except MiniboxError as e:
         assert e.status == 400, e
+    if any(p["name"] == "quant-demo" for p in mb.profiles()):
+        convert = ("import QuantLib as qlib\ndef main(params):\n"
+                   "    return params['notional'] * qlib.getCurve('EUR').getSpot('EURUSD')\n")
+        job = mb.run_profile("quant-demo", convert, {"notional": Decimal("1000000.50")})
+        assert job["status"] == "succeeded" and job["result"] == Decimal("1085000.542500"), job
+        print("profile:", job["result"])
     print("client smoke test passed")

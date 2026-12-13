@@ -59,6 +59,8 @@ Print one machine-readable execution report to stdout, with script logs represen
 
 ## 2. Implement small, administrator-controlled profiles
 
+> **Status:** implemented. Profiles are loaded from `PROFILES_FILE` by `boxd run`, the API and the workers. Builds are published atomically by `deploy/build-profile.sh`; a version is ready only once it is read-only and has its manifest. Restricted profiles are limited to named API keys (`API_KEYS=name:secret`, `allowed_keys`). See [profiles.md](profiles.md).
+
 A **profile** names the environment a script sees. A **runtime adapter** prepares the script and fixed invocation for that environment. Many profiles can use the same Python adapter. Start with a local configuration file and the existing runtime packaging. No plugin server or dynamic package installer is needed.
 
 Example administrator configuration, using illustrative installation paths and versions.
@@ -151,6 +153,8 @@ These six choices are decided. Implement them as written, so the design stays si
 
 ## 3. Share one execution path
 
+> **Status:** implemented for profile jobs. `boxd run`, `boxd check-env` and the worker all run profile jobs through `exec.rs`, which handles preparation, `minibox` arguments, the outcome and the exact result. Pins are checked again before every attempt. **Remaining:** v1 `kind`s still use the legacy argument builder in `sandbox.rs`; they aren't yet adapters. `python-main` always needs `main(params)`, and there is no plain-script adapter yet.
+
 Use small modules within the service crate. The local command and [worker](../crates/service/src/worker.rs) should both call the same preparation, sandbox invocation and result collection code. Keep queue claims and retries in the worker.
 
 1. Validate common fields, resolve the profile and prepare named file bindings. Accept zero or more inputs. Keep caller parameters as a bounded JSON object. Validate the size and nesting before admission.
@@ -161,6 +165,12 @@ Use small modules within the service crate. The local command and [worker](../cr
 6. Return status, exit code, duration, bounded stdout and stderr, truncation flags, output paths and sizes, and optional structured result. Keep report data separate from user-controlled return values. Only publish files belonging to the committed attempt.
 
 ## 4. Generalise data files and expose the optional API
+
+> **Status:** implemented.
+> - `POST /v2/files` (any format, stored as `files/<sha256>.data` beside Parquet), `GET /v2/profiles`, `POST /v2/jobs`, `GET /v2/jobs/{id}` and downloads ([api.md](api.md#v2-profile-jobs)).
+> - v1 is unchanged except that `result` is now exact.
+> - Integration tests show that `boxd run` and HTTP give identical results digit for digit.
+> - **Remaining:** the mixed-file demo checks Parquet only by its bytes, because the quant-demo environment has no pyarrow.
 
 Keep the [v1 routes](../crates/service/src/api.rs), persisted jobs, upload IDs and downloads compatible. Add a thin v2 mapping to the same execution path. Avoid a second execution implementation.
 

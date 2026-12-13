@@ -12,7 +12,7 @@ x-common: &common
   build:
     context: ..
     dockerfile: deploy/Dockerfile
-    target: runtime
+    target: ${MINIBOX_TARGET:-runtime}   # runtime-demo adds the quant-demo profile
   image: minibox:latest
   restart: unless-stopped
   environment: &env
@@ -22,6 +22,10 @@ x-common: &common
     RUST_LOG: info
   volumes:
     - data:/data
+    # Runtime profiles (docs/profiles.md), read-only, in the API *and* the workers:
+    # - /etc/minibox:/etc/minibox:ro
+    # - /opt/minibox-profiles:/opt/minibox-profiles:ro
+    # - /srv/minibox-snapshots:/srv/minibox-snapshots:ro
 
 services:
   api:

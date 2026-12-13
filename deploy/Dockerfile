@@ -2,6 +2,8 @@
 #   dev     - Rust toolchain + Python runtime, used by dev/shell.sh and dev/test.sh
 #   build   - compiles the release binaries
 #   runtime - slim image that runs `boxd api` or `boxd worker`
+#   runtime-demo - runtime + the quant-demo profile (used by deploy/e2e.sh); real
+#             deployments mount their own profiles instead (docs/profiles.md)
 
 # ---- Python environment that sandboxed jobs see (/opt/runtime) -------------
 FROM rust:1-bookworm AS dev
@@ -51,3 +53,11 @@ RUN useradd -m -u 1000 box && mkdir -p /data && chown box /data
 USER box
 ENV DATA_DIR=/data MINIBOX_BIN=/usr/local/bin/minibox
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/boxd"]
+
+# ---- runtime + the demo profile (deploy/e2e.sh) -------------------------------
+# Profiles are deployment data: production images mount PROFILES_FILE, the
+# environments and the snapshots read-only into the API and the workers.
+FROM runtime AS runtime-demo
+COPY --from=dev /opt/minibox-profiles /opt/minibox-profiles
+COPY --from=dev /srv/minibox-snapshots /srv/minibox-snapshots
+COPY --from=dev /etc/minibox/profiles.toml /etc/minibox/profiles.toml

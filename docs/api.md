@@ -2,7 +2,12 @@
 
 The API is served by `boxd api` (or `boxd all`) on `BIND` (default `0.0.0.0:8080`).
 
-All `/v1` routes need `Authorization: Bearer <key>` when `API_KEYS` is set. Without a valid key they return `401`. `/healthz` never needs a key.
+All `/v1` and `/v2` routes need `Authorization: Bearer <key>` when `API_KEYS` is set. Without a valid key they return `401`. `/healthz` never needs a key.
+
+- **v1** runs Python, SQL or shell code in the shared runtime over Parquet files.
+- **v2** runs a script with an administrator-approved **profile**: approved libraries plus read-only datasets ([profiles.md](profiles.md)). It takes typed parameters and uploads of any format, and runs through the same execution engine as `boxd run`.
+
+v1 is unchanged and fully supported.
 
 Errors are JSON: `{"error": "<message>"}`.
 
@@ -13,6 +18,11 @@ Errors are JSON: `{"error": "<message>"}`.
 - [`POST /v1/jobs`](#post-v1jobs): submit a job
 - [`GET /v1/jobs/{id}`](#get-v1jobsid): status and results
 - [`GET /v1/jobs/{id}/files/{path}`](#get-v1jobsidfilespath): download an output file
+- [v2: profile jobs](#v2-profile-jobs)
+  - [`POST /v2/files`](#post-v2files): upload any file
+  - [`GET /v2/profiles`](#get-v2profiles): the profiles you may use
+  - [`POST /v2/jobs`](#post-v2jobs): submit a script for a profile
+  - [`GET /v2/jobs/{id}`](#get-v2jobsid) and [`GET /v2/jobs/{id}/files/{path}`](#get-v2jobsidfilespath)
 - [What the job sees](#what-the-job-sees)
 - [Limits](#limits)
 
@@ -139,7 +149,7 @@ Add `?wait=N` (N ≤ 30 seconds) to long-poll: the request returns as soon as th
 
 | Field | |
 |---|---|
-| `result` | The parsed contents of `/work/result.json`, if the job wrote valid JSON of at most 1 MiB. Otherwise `null`. |
+| `result` | The contents of `/work/result.json`, if the job wrote valid JSON of at most 1 MiB, **exactly as written**: it is never parsed into floats and re-encoded, so big integers and long decimals keep every digit. Otherwise `null`. |
 | `stdout`, `stderr` | Captured output, capped at 1 MiB each. `*_truncated` is `true` when the cap was hit. |
 | `files` | Regular files the job left in `/work`, as paths relative to `/work`. Capped at 100 files and 64 MiB in total; `files_truncated` is `true` when a cap was hit. |
 | `layers` | Which sandbox layers were active for this run. |
@@ -169,6 +179,94 @@ The response is the raw bytes with:
 That way a browser never renders job output as a web page.
 
 It returns `404` for unknown jobs or files, for paths containing `..`, and for anything that isn't a regular file.
+
+---
+
+## v2: profile jobs
+
+A v2 job names a **profile**, which is configured by the administrator in `PROFILES_FILE`. The profile decides the environment (its libraries), the adapter that starts the script and the read-only datasets. Callers never choose interpreters, host paths, packages or environment variables.
+
+A v2 job runs through the same execution code as `boxd run`, so the same script and parameters give byte-for-byte the same `result` through either interface.
+
+### `POST /v2/files`
+
+Upload any file as the raw request body: Parquet, CSV, JSON or anything else up to `MAX_UPLOAD_MB`.
+
+```json
+201 {"file_id": "9f2c…", "size": 27, "parquet": false}
+```
+
+- `file_id` is the SHA-256 of the bytes, exactly as for v1. A Parquet file gets the same id through `/v1/files` and `/v2/files`, and is stored once.
+- A file has no name of its own. Each job chooses the name it appears under in `/input`.
+- Expiry and pinning work exactly as for v1 uploads.
+- v1 jobs still accept only Parquet uploads.
+
+### `GET /v2/profiles`
+
+The profiles this key may use. A restricted profile is listed only for the named keys it allows. No host paths are shown.
+
+```json
+200 {"profiles": [{"name": "quant-demo", "version": "1", "adapter": "python-main",
+                   "imports": ["QuantLib"], "datasets": ["market.json"],
+                   "timeout_s": 30, "max_timeout_s": 60, "restricted": false}]}
+```
+
+### `POST /v2/jobs`
+
+```json
+{
+  "profile": "quant-demo",
+  "parameters": {"notional": 1000000},
+  "script": "import QuantLib as qlib\ndef main(params):\n    return str(params['notional'] * qlib.getCurve('EUR').getSpot('EURUSD'))",
+  "inputs": [{"file_id": "9f2c…", "name": "trades.csv"}, {"share_path": "desk/positions.csv"}],
+  "limits": {"timeout_s": 20}
+}
+```
+
+| Field | |
+|---|---|
+| `profile` | Required. A configured profile the caller may use. |
+| `script` | Required. For `python-main`, a module defining `main(params)`; its return value is the result ([profiles.md](profiles.md#the-python-main-adapter)). At most `MAX_CODE_KB`. |
+| `parameters` | A JSON object, default `{}`. It may be at most 64 KiB as written, nested at most 32 levels deep, and contain no number beyond float range. The script receives it **exactly as sent**: integers at any size, and fractions as `Decimal` ([exact numbers](profiles.md#exact-numbers)). |
+| `inputs` | Optional. Uploads need a `name`. Share inputs (beneath `SHARE_ROOT`) default to their file name. Names may not repeat, and may not match one of the profile's datasets. |
+| `limits.timeout_s` | Optional. The default is the profile's `timeout_s`, otherwise `DEFAULT_TIMEOUT_S`. A request above the cap (the profile's `max_timeout_s`, never more than `MAX_TIMEOUT_S`) is rejected, not reduced. |
+
+At admission the service records the profile's revision and dataset snapshots: `version`, `lock_sha256`, `manifest_sha256` and each dataset's SHA-256. Before **every attempt**, including retries after a worker crash, the worker checks them again. If anything changed, the job ends with `status: error` and either `profile revision unavailable: …` or `dataset snapshot unavailable: …`. A job never silently runs against other libraries or data.
+
+| Status | When |
+|---|---|
+| `202` | Queued: `{"job_id": "...", "status": "queued"}`. |
+| `400` | Malformed request, unknown field, unknown profile, invalid parameters, script, inputs or timeout. |
+| `403` | The profile is restricted, and the key isn't a named key it lists. With authentication off (`API_KEYS` empty), restricted profiles are always refused. |
+| `429` | The queue is full. |
+| `503` | The profile's environment or a dataset is unavailable on this server (for example, not installed or mid-build). |
+
+A refused request leaves nothing behind: no job directory, upload pin or queue entry.
+
+### `GET /v2/jobs/{id}`
+
+The same long-polling as v1 (`?wait=N`, at most 30 seconds). The fields match `boxd run`'s report:
+
+```json
+200 {
+  "job_id": "…", "status": "succeeded", "error": null, "exit_code": 0, "duration_ms": 63,
+  "attempts": 1, "created_at": 1797169622, "started_at": 1797169622, "finished_at": 1797169623,
+  "profile": {"profile": "quant-demo", "version": "1", "lock_sha256": "…", "manifest_sha256": "…",
+              "datasets": {"market.json": "e933…"}},
+  "result": "1085000.0000",
+  "logs": {"stdout": "", "stderr": "", "stdout_truncated": false, "stderr_truncated": false},
+  "outputs": [{"path": "result.json", "size": 14}], "outputs_truncated": false,
+  "denials": [], "layers": {…}
+}
+```
+
+- **`result`:** the script's return value, exactly as written. Parse it with a decoder that keeps big numbers if you need them: Python's `json.loads(text, parse_float=Decimal)` does, and so does `examples/minibox_client.py`.
+- **Adapter errors** (a missing `main()`, or a return value that isn't plain JSON) give `status: failed` and `error: "adapter error: see logs.stderr"`.
+- **v1 jobs** are visible here too, with `kind` in place of `profile`.
+
+### `GET /v2/jobs/{id}/files/{path}`
+
+The same as [`GET /v1/jobs/{id}/files/{path}`](#get-v1jobsidfilespath).
 
 ---
 
@@ -255,7 +353,8 @@ python -c "import duckdb; print(duckdb.sql(\"select count(*) from '/input/data.p
 | | Default | Setting |
 |---|---|---|
 | Upload size | 2 GiB | `MAX_UPLOAD_MB` |
-| Code size | 256 KiB | `MAX_CODE_KB` |
+| Code size (v1 `code`, v2 `script`) | 256 KiB | `MAX_CODE_KB` |
+| v2 `parameters` | 64 KiB as written, nested at most 32 levels | — |
 | Inputs per job | 16 | `MAX_INPUTS` |
 | Queued jobs | 10,000 | `MAX_QUEUE` |
 | Timeout | 60 s default, 300 s max | `DEFAULT_TIMEOUT_S`, `MAX_TIMEOUT_S` |

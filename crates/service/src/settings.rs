@@ -10,7 +10,7 @@ pub struct Settings {
     pub data_dir: PathBuf,
     pub bind: String,
     /// Accepted bearer tokens. Empty = no auth (development only; logged loudly).
-    pub api_keys: Vec<String>,
+    pub api_keys: Vec<ApiKey>,
     pub max_upload_bytes: u64,
     pub max_code_bytes: usize,
     pub max_inputs: usize,
@@ -38,6 +38,44 @@ pub struct Settings {
     pub profiles_file: PathBuf,
 }
 
+/// One `API_KEYS` entry: `secret`, or `name:secret` for a named key (needed
+/// for restricted profiles, which list the key names they allow).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApiKey {
+    pub name: Option<String>,
+    pub secret: String,
+}
+
+impl ApiKey {
+    /// `name:secret` if the part before the first `:` is a plain name
+    /// (letters, digits, `-`, `_`, `.`), otherwise the whole entry is the secret.
+    pub fn parse(entry: &str) -> ApiKey {
+        if let Some((name, secret)) = entry.split_once(':') {
+            let plain = !name.is_empty()
+                && name.len() <= 64
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+            if plain && !secret.is_empty() {
+                return ApiKey {
+                    name: Some(name.to_string()),
+                    secret: secret.to_string(),
+                };
+            }
+        }
+        ApiKey {
+            name: None,
+            secret: entry.to_string(),
+        }
+    }
+}
+
+impl From<&str> for ApiKey {
+    fn from(s: &str) -> ApiKey {
+        ApiKey::parse(s)
+    }
+}
+
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
@@ -61,8 +99,9 @@ impl Settings {
             api_keys: var("API_KEYS")
                 .map(|v| {
                     v.split(',')
-                        .map(|k| k.trim().to_string())
+                        .map(str::trim)
                         .filter(|k| !k.is_empty())
+                        .map(ApiKey::parse)
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -166,6 +205,26 @@ mod tests {
         s.required_layers.pop();
         s.default_timeout_s = 999;
         assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn api_keys_may_be_named() {
+        assert_eq!(
+            ApiKey::parse("batch:s3cret"),
+            ApiKey {
+                name: Some("batch".into()),
+                secret: "s3cret".into()
+            }
+        );
+        for unnamed in ["plain-secret", ":x", "a b:x", "name:", "x/y:z"] {
+            assert_eq!(ApiKey::parse(unnamed).name, None, "{unnamed}");
+            assert_eq!(ApiKey::parse(unnamed).secret, unnamed);
+        }
+        assert_eq!(
+            ApiKey::parse("k:a:b").secret,
+            "a:b",
+            "only the first ':' separates"
+        );
     }
 
     #[test]

@@ -36,6 +36,8 @@ Every goal below is tested in `crates/sandbox/tests/escape.rs` with all layers o
 - **The worker's uid.** Inside the sandbox the job's uid maps to the worker's unprivileged uid. A full escape of every layer would land as that uid, with access to `DATA_DIR`. Put workers in their own pods with nothing else mounted, and keep `automountServiceAccountToken: false`.
 - **Side channels.** Timing, cache and speculative-execution attacks between jobs on the same machine are not addressed. Use dedicated nodes for tenants who must not share hardware.
 - **Results are attacker-controlled.** stdout, `result.json` and output files come from the job. Treat them as data, never as instructions, especially before feeding them to an LLM.
+- **Profile contents are not secret from scripts.** Read-only mounts protect the integrity of libraries and datasets, not their secrecy: a script can read and print everything its profile mounts. Restricted profiles control *who may run* with them. Don't put credentials or code that callers must never see into a profile.
+- **Job ids are bearer capabilities.** Any accepted key that knows a job id can read its status and files, as in v1. Restricted profiles don't make the *results* of their jobs restricted.
 - **Availability within limits.** A job can use its full CPU, memory and time budget. Size `WORKER_SLOTS` and the container limits accordingly.
 - **`DATA_DIR` and the API.** The queue, job status and results live in `DATA_DIR`. Anything that can write to it (outside the sandbox) can queue jobs or change results, so mount it only into the API and workers. Jobs themselves can't reach it: their view holds only their own inputs, code and scratch space. Static API keys must be kept secret and the API put behind TLS.
 

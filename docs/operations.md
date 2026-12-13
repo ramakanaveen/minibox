@@ -12,8 +12,8 @@ How to deploy, size, monitor and troubleshoot minibox.
 - [Security checklist](#security-checklist)
 - [Monitoring](#monitoring)
 - [Troubleshooting](#troubleshooting)
+- [Runtime profiles](#runtime-profiles)
 - [Upgrading](#upgrading)
-- Runtime profiles (installing and building them): [profiles.md](profiles.md)
 
 ---
 
@@ -102,7 +102,9 @@ Before you apply them:
 
 ```
 DATA_DIR/
-  files/<sha256>.parquet     uploaded inputs (content-addressed); mtime = last use
+  files/<sha256>.parquet     uploaded Parquet inputs (content-addressed); mtime = last use
+  files/<sha256>.data        other uploads (v2: CSV, JSON, ...), same rules
+  cache/datasets/            profile dataset hashes (path, size, mtime, inode)
   pins/<sha256>/<job-id>     unfinished jobs using an upload: it can't be deleted
   locks/<xx>.lock            flock()s serialising upload publish / pin / delete
   tmp/                       uploads in progress
@@ -182,6 +184,22 @@ Deletion happens within about an hour of the deadline. After an upload is delete
 | `/healthz` returns `503 queue: …` | `DATA_DIR` is unavailable or not writable on that pod. | Check the volume mount and its permissions (uid 1000 must be able to write). |
 | A job is claimed twice, or the queue bound is exceeded, on shared storage | The storage doesn't really share `flock` between hosts (NFSv3 without `lockd`, some FUSE file systems). | Use NFSv4 or another storage from the [list above](#storage). |
 
+## Runtime profiles
+
+Profiles (v2 jobs and `boxd run`) are deployment data, not part of the image. To set them up:
+1. **Build each version** with `deploy/build-profile.sh` ([profiles.md](profiles.md#building-a-profile-version)), on a host that can run sandboxes or offline with `OFFLINE=1`.
+2. **Mount read-only into the API and every worker:**
+   - `PROFILES_FILE` (default `/etc/minibox/profiles.toml`);
+   - the environments (e.g. `/opt/minibox-profiles`);
+   - the snapshots (e.g. `/srv/minibox-snapshots`).
+
+   On Kubernetes or OpenShift, use a ConfigMap for the file and read-only volumes for the rest (commented in `deploy/k8s/minibox.yaml` and `deploy/docker-compose.yml`).
+3. **Restart** the API and the workers after changing the file. A start-up with an invalid file fails, naming the profile.
+4. **Publish a new snapshot or version** by adding a new directory and pointing the profile at it. Never change files in place: jobs already queued with the old ones end with `dataset snapshot unavailable` or `profile revision unavailable` instead of silently using new data.
+5. **Grant restricted profiles** to named keys: `API_KEYS=batch:<secret>,…` and `allowed_keys = ["batch"]`.
+
+`deploy/Dockerfile` has a `runtime-demo` target: the runtime image plus the quant-demo profile, which `deploy/e2e.sh` uses.
+
 ## Upgrading
 
 - **Workers drain gracefully:** on `SIGTERM` they stop claiming jobs, finish the ones they're running (within the grace period) and keep heartbeating until they're done. Jobs killed harder than that are re-queued by the reaper, so rolling restarts lose no work.
@@ -191,4 +209,7 @@ Deletion happens within about an hour of the deadline. After an upload is delete
   3. Stop the old workers, deploy v0.3 (API and workers), then remove Redis and its settings (`REDIS_URL`, `REDIS_PREFIX`).
 
   Uploads carry over. Status and results of jobs that finished before the upgrade aren't served by v0.3, because their status lived in Redis; their files stay in `DATA_DIR` until the sweep removes them.
+- **Adding profiles and v2 (after v0.3):** no migration is needed. v1 routes, jobs, uploads and results are unchanged, except that `result` now keeps the exact digits `result.json` contains (it used to be re-encoded through floats). Two things to check:
+  - **API keys containing `:`.** An `API_KEYS` entry whose part before the first `:` is a plain name (`letters digits - _ .`) is now read as `name:secret`. Check for existing keys of that form.
+  - **Mixed versions.** Old workers can't run v2 jobs, so roll out the workers before the API.
 - **Allow-list changes:** if you change the seccomp allow-list, regenerate `deploy/worker-seccomp.json` (`minibox docker-seccomp`) and roll it out to nodes **before** the new image.

@@ -10,7 +10,7 @@
 //! under `logs`). Exit status: 0 succeeded, 1 failed, 124 timed out,
 //! 2 rejected or not runnable, 130 interrupted.
 
-use crate::exec::{self, Run, ADAPTER_ERROR_EXIT};
+use crate::exec::{self, Run};
 use crate::model::JobState;
 use crate::profiles::{self, Profiles};
 use crate::sandbox;
@@ -269,6 +269,7 @@ pub async fn main(args: &[String]) -> i32 {
         script: &script,
         params: &raw_params,
         inputs: &inputs,
+        shares: &[],
         timeout_s,
     };
     let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
@@ -298,10 +299,7 @@ pub async fn main(args: &[String]) -> i32 {
 
     let out_dir = dir.0.join("out");
     let result = exec::read_result(&out_dir);
-    let (state, mut error) = report.outcome();
-    if report.status == "exited" && report.exit_code == Some(ADAPTER_ERROR_EXIT) {
-        error = Some("adapter error: see logs.stderr".into());
-    }
+    let (state, error) = exec::outcome(&report);
     let mut copy_error = None;
     if let Some(dest) = &opts.output {
         if let Err(e) = std::fs::create_dir_all(dest)
@@ -387,6 +385,7 @@ pub async fn check_env(args: &[String]) -> i32 {
         script: &script,
         params: "{}",
         inputs: &[],
+        shares: &[],
         timeout_s: settings.default_timeout_s,
     };
     match run.execute(&dir.0).await {

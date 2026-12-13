@@ -1,0 +1,37 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: tests (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      # Ubuntu 24.04 blocks unprivileged user namespaces by default; the sandbox needs them.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Kernel and LSMs
+        run: uname -a && cat /sys/kernel/security/lsm && echo
+      - name: All tests (sandbox unit/escape/functional + service with Redis)
+        run: dev/test.sh
+
+  e2e:
+    name: docker compose e2e (x86_64)
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: 50 jobs on 3 workers, then kill a worker mid-job
+        run: deploy/e2e.sh

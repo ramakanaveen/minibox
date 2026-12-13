@@ -1,5 +1,7 @@
 # minibox
 
+[![test](https://github.com/ramakanaveen/minibox/actions/workflows/test.yml/badge.svg)](https://github.com/ramakanaveen/minibox/actions/workflows/test.yml)
+
 Run untrusted code (Python, DuckDB SQL or shell, typically written by an LLM) over Parquet files, safely and at scale.
 
 A client uploads a Parquet file (or points at one on a NAS share) and submits code. A worker runs that code in a fresh **minibox** sandbox. The client gets back stdout, stderr, `result.json` and any files the job wrote. The code never sees the host, the network, other jobs or the service's credentials.
@@ -175,6 +177,8 @@ dev/shell.sh       # Linux shell; binaries in /home/dev/target/release
 dev/smoke.sh       # (inside dev/shell.sh) Python/SQL/shell jobs over a 1M-row file
 deploy/e2e.sh      # full docker compose deployment test
 ```
+
+CI (`.github/workflows/test.yml`) runs `dev/test.sh` on x86_64 and arm64 Ubuntu 24.04 runners, then `deploy/e2e.sh` on x86_64.
 
 Tests:
 - `crates/sandbox/tests/escape.rs`: hostile code. Each attack goal runs under every layer configuration.

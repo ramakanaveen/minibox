@@ -51,7 +51,8 @@ Implementation notes:
 
   Escape tests run every attack goal under each layer configuration.
 - `deploy/e2e.sh` runs the docker compose deployment: 50 jobs on 3 workers, then a worker is killed mid-job and the job is re-queued.
-- Verified on Docker Desktop, arm64, kernel 7.0, Landlock ABI 8. x86_64 has not been re-run since the rewrite.
+- Verified on Docker Desktop, arm64, kernel 7.0, Landlock ABI 8.
+- GitHub Actions (`.github/workflows/test.yml`) runs `dev/test.sh` on x86_64 and arm64 Ubuntu 24.04, then `deploy/e2e.sh` on x86_64.
 
 ## Known limits
 - The kernel is shared: use a Kata/Firecracker runtime class for that layer.

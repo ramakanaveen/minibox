@@ -4,6 +4,7 @@
 Build a simple, independent Linux application that runs untrusted scripts against approved libraries, typed parameters and read-only data files. Collect bounded logs, optional structured results and output files. A human or an LLM can supply the script. Keep domain logic in the libraries and scripts.
 
 ## Next implementation
+Read [Minibox and gVisor](docs/minibox-and-gvisor.md) for the product rationale, isolation boundaries and worked library example.
 Follow [the build instructions](docs/script-execution.md) in order. Start with a local Python profile, a packaged example quant library, an offline data snapshot and a parameterised script. Reuse the same execution path for the optional HTTP service. Preserve v1 and the filesystem queue. Keep the sandbox independent of languages and business domains. The proposed interfaces in the handoff are targets, not current features.
 
 ## Layout (Cargo workspace, v0.3; v0.2 rewrite 13 Dec 2026; Redis removed in v0.3)

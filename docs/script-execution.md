@@ -51,11 +51,16 @@ A **profile** names the environment a script sees. A **runtime adapter** prepare
 Example administrator configuration, using illustrative installation paths and versions.
 
 ```toml
+# /etc/minibox/profiles.toml (PROFILES_FILE)
 [profiles.quant-demo]
 version = "1"
 adapter = "python-main"
 environment = "/opt/minibox-profiles/quant-demo/1"
-timeout_s = 30
+imports = ["QuantLib"]  # checked in the real sandbox when the environment is built
+timeout_s = 30          # default for this profile
+max_timeout_s = 60      # optional cap; never above the deployment's MAX_TIMEOUT_S
+restricted = false      # true: only the API keys named in allowed_keys may use it
+# allowed_keys = ["batch"]
 
 [profiles.quant-demo.datasets]
 "market.json" = "/srv/minibox-snapshots/demo-001/market.json"
@@ -67,6 +72,55 @@ timeout_s = 30
 - Resolve and record the profile ID, immutable revision and dataset snapshot IDs at admission. Workers and retries must use that revision or report that it is unavailable. Never silently substitute a newer environment. Keep local execution simple by resolving the same configuration directly.
 - Assume a script can inspect and copy every library and dataset it can access. Read-only mounts protect integrity. They provide no secrecy from the script. Exclude secrets, credentials and libraries whose contents callers must never see. Keep networking disabled. Fetch any live data upstream and supply a snapshot.
 - Respect deployment ceilings and existing output, storage, process and time limits. Reject unsupported overrides. Do not promise per-job memory enforcement where only a container-wide cap exists.
+
+### Settled design decisions
+
+These six choices are decided. Implement them as written, so the design stays simple and needs no infrastructure beyond the host and `DATA_DIR`.
+
+**1. Revisions are versioned directories, fingerprinted by their lockfile.**
+- A profile revision is its `version` string. Its environment directory (`/opt/minibox-profiles/<name>/<version>`) is immutable once published. Any change, even one package, is a new version in a new directory.
+- At admission, record `profile`, `version` and `lock_sha256`, the SHA-256 of `<environment>/uv.lock`, in the job spec.
+- Before every attempt, the worker (and `boxd run`) recomputes `lock_sha256`. If the profile, the version or the lockfile is missing or different, the job ends with `error: profile revision unavailable`. Never substitute another revision, and don't hash the whole environment tree.
+
+**2. Dataset snapshot ids are content hashes.**
+- A dataset is a single read-only file. Its snapshot id is the SHA-256 of its contents, recorded per dataset name at admission.
+- Each attempt verifies that the file still has that hash before it is bound; otherwise `error: dataset snapshot unavailable`.
+- To avoid rehashing large files, cache hashes in `DATA_DIR/cache/datasets/<sha256 of path>.json`, keyed by path, size, modification time and inode. Rehash when any of these change.
+- Directories as datasets are out of scope for now.
+
+**3. Restricted profiles are granted to named API keys.**
+- `API_KEYS` also accepts `name:secret` entries. Plain `secret` entries keep working; they are authenticated but have no name.
+- Ordinary profiles are available to every caller the API accepts.
+- A profile with `restricted = true` is available only to keys named in its `allowed_keys`. An unnamed key, a key that isn't listed, or a deployment with authentication off (`API_KEYS` empty) gets `403`. An unknown profile gets `400`.
+- `boxd run` is the local operator acting on their own host and configuration, so it may use restricted profiles.
+
+**4. A profile's `timeout_s` is its default; ceilings are explicit.**
+- A job without a timeout gets the profile's `timeout_s`, otherwise the deployment's `DEFAULT_TIMEOUT_S`.
+- A caller may request any timeout up to the profile's `max_timeout_s` (if set) and never above `MAX_TIMEOUT_S`. Larger requests are rejected with `400`, not silently clamped.
+
+**5. Each profile version is built from a `uv` project, offline.**
+- The source of a version is a `uv` project: `pyproject.toml`, `uv.lock`, and a `wheels/` folder for supplied wheels, referenced with `[tool.uv.sources]` path entries.
+- One documented script builds it into the environment directory:
+  - `uv sync --frozen --no-dev` with `UV_PROJECT_ENVIRONMENT=<environment>/.venv`;
+  - `UV_PYTHON_INSTALL_DIR=<environment>/python`, so a Python version the host lacks is installed inside the mounted directory;
+  - the lockfile is copied to `<environment>/uv.lock`.
+- Native libraries must ship inside the wheels (manylinux) or under `<environment>/lib`. The adapter adds that directory to `LD_LIBRARY_PATH`.
+- The build ends by importing the profile's `imports = [...]` list through the real sandbox with only that profile mounted. A failed import fails the build.
+- Use `uv` only: no pip, no plain venv.
+
+**6. Profiles come from one TOML file, read at start-up.**
+- `PROFILES_FILE`, default `/etc/minibox/profiles.toml`. If the file is missing, there are no profiles and v1 behaves exactly as before.
+- The API and workers read it at start-up, so changes need a restart. `boxd run` reads it on every run.
+- Validation refuses to start, with a clear message, when:
+  - an adapter is unknown;
+  - a path is relative;
+  - an environment or dataset lies under a path every sandbox already sees (`/usr`, `/bin`, `/sbin`, `/lib*`, `/opt/runtime`) or under `DATA_DIR`;
+  - two datasets in one profile share a name.
+- On Kubernetes or OpenShift, mount the file from a ConfigMap at `/etc/minibox`. Mount environments and snapshots from read-only volumes at `/opt/minibox-profiles` and `/srv/minibox-snapshots`, in the API and the workers. The API needs them for the admission fingerprints.
+
+**Supporting changes this requires:**
+- **The sandbox crate (small and backward compatible).** Add a `minibox run` option that leaves out the default `/opt/runtime` mount, so a profile job sees only its own environment (plus the system directories) via `--ro`. Existing command lines keep their current behaviour.
+- **The service crate.** It may add a small TOML parser dependency. That's a library, not infrastructure. No other new dependencies are needed for these decisions.
 
 ## 3. Share one execution path
 

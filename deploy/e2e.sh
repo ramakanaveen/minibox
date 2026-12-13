@@ -21,3 +21,6 @@ import polars as pl; n=1_000_000
 pl.DataFrame({'region': ['north','south','east','west']*(n//4), 'amount': [i%100 for i in range(n)]}).write_parquet('/out/sales.parquet')"
 
 python3 e2e.py "$TMP/sales.parquet"
+
+echo "== example client (examples/minibox_client.py)"
+python3 ../examples/minibox_client.py "$API" "$API_KEYS" "$TMP/sales.parquet"

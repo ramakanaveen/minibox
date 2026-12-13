@@ -23,9 +23,10 @@ Original motivation: an LLM summarising database results hallucinated numbers. T
   - `e2e.sh` + `e2e.py`.
 - `dev/`:
   - `test.sh`: full test suite in Docker, with Redis.
-  - `shell.sh`: a Linux shell in the dev container.
+  - `shell.sh`: a Linux shell in the dev container (`dev/shell.sh -c 'CMD'` runs one command).
   - `smoke.sh`: manual job run in the dev container.
-- `docs/threat-model.md`.
+- `docs/`: `api.md`, `architecture.md`, `operations.md`, `llm-integration.md`, `threat-model.md`. Plus `CONTRIBUTING.md`, `SECURITY.md`.
+- `examples/minibox_client.py`: stdlib API client; its smoke test runs in `deploy/e2e.sh`.
 - `legacy/v1/` is the old prototype. It is not built and is kept for reference.
 
 ## Sandbox design (see README for the layer table)
@@ -50,7 +51,7 @@ Implementation notes:
   - service: 11 unit + 10 integration against real Redis.
 
   Escape tests run every attack goal under each layer configuration.
-- `deploy/e2e.sh` runs the docker compose deployment: 50 jobs on 3 workers, then a worker is killed mid-job and the job is re-queued.
+- `deploy/e2e.sh` runs the docker compose deployment: 50 jobs on 3 workers, then a worker is killed mid-job and the job is re-queued, then the example client's smoke test.
 - Verified on Docker Desktop, arm64, kernel 7.0, Landlock ABI 8.
 - GitHub Actions (`.github/workflows/test.yml`) runs `dev/test.sh` on x86_64 and arm64 Ubuntu 24.04, then `deploy/e2e.sh` on x86_64.
 
@@ -59,6 +60,7 @@ Implementation notes:
 - The job's uid maps to the worker's uid.
 - No per-job cgroup: memory is limited by the container, with `WORKER_SLOTS=1`.
 - `/proc` is off by default.
+- Uploaded files (`DATA_DIR/files`) are never expired automatically; only job dirs and tmp are swept.
 
 ## Not built yet / open questions
 - The LLM side (tool definition, retries on stderr, number verifier) from the original plan. It should call this service's API.

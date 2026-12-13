@@ -16,6 +16,18 @@ client ──HTTP──▶ api (stateless, N replicas) ──▶ Redis queue ─
 - **`runtime/`**: the Python environment jobs see (polars, duckdb, pyarrow), installed with `uv`.
 - **`deploy/`**: Dockerfile, docker compose, Kubernetes manifests, the worker seccomp profile and the end-to-end test.
 
+## Documentation
+
+| | |
+|---|---|
+| [docs/api.md](docs/api.md) | API reference: every route, field, status and limit; what the job sees. |
+| [docs/llm-integration.md](docs/llm-integration.md) | Using minibox as an LLM's code-interpreter tool: tool schema, prompt, retry loop, number check. |
+| [docs/architecture.md](docs/architecture.md) | How it works inside: service, queue, the sandbox step by step, the Sentry. |
+| [docs/operations.md](docs/operations.md) | Deploying, sizing, storage, security checklist, monitoring, troubleshooting. |
+| [docs/threat-model.md](docs/threat-model.md) | What is and isn't protected. |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Tests, escape tests, extending the syscall allow-list. |
+| [examples/minibox_client.py](examples/minibox_client.py) | A small Python API client (standard library only). |
+
 ## The sandbox: defence in depth
 
 No sandbox is bulletproof, so minibox stacks independent layers. An escape would need a bug in each layer that applies to it. The escape tests run every attack with all layers on, and again with each optional layer turned off.
@@ -173,7 +185,7 @@ Linux is required. On macOS everything runs in Docker:
 
 ```bash
 dev/test.sh        # build + all tests (unit, escape suite, functional, service with Redis)
-dev/shell.sh       # Linux shell; binaries in /home/dev/target/release
+dev/shell.sh       # Linux shell; binaries in /home/dev/target/release (or dev/shell.sh -c 'CMD')
 dev/smoke.sh       # (inside dev/shell.sh) Python/SQL/shell jobs over a 1M-row file
 deploy/e2e.sh      # full docker compose deployment test
 ```

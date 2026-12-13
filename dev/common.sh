@@ -1,4 +1,7 @@
 # Shared by shell.sh and test.sh.
+# Cargo's build output lives in the Docker volume minibox-target, or in the
+# host directory MINIBOX_TARGET (an absolute path; CI caches it between runs).
+# MINIBOX_CARGO_REGISTRY optionally keeps downloaded crates the same way.
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 IMAGE=minibox-dev
 docker build -q --target dev -t "$IMAGE" -f "$ROOT/deploy/Dockerfile" "$ROOT" >/dev/null || exit 1
@@ -12,6 +15,7 @@ run() {
         --security-opt systempaths=unconfined \
         --memory=4g \
         -v "$ROOT":/src \
-        -v minibox-target:/home/dev/target \
+        -v "${MINIBOX_TARGET:-minibox-target}":/home/dev/target \
+        ${MINIBOX_CARGO_REGISTRY:+-v "$MINIBOX_CARGO_REGISTRY":/usr/local/cargo/registry} \
         "$IMAGE" "$@"
 }

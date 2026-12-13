@@ -2,15 +2,35 @@ name: test
 
 on:
   push:
+    branches: ['**']   # not tags: a tag's commit was already tested on its branch
   pull_request:
+
+# A newer push to the same branch supersedes a running check (never on main).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   lint:
     name: rustfmt + clippy
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    env:
+      MINIBOX_TARGET: ${{ github.workspace }}/../cargo-target
+      MINIBOX_CARGO_REGISTRY: ${{ github.workspace }}/../cargo-registry
     steps:
       - uses: actions/checkout@v4
+      # Compiled dependencies and downloaded crates survive between runs; only
+      # this repository's crates are rebuilt. A new Cargo.lock starts a new cache.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.MINIBOX_TARGET }}
+            ${{ env.MINIBOX_CARGO_REGISTRY }}
+          key: cargo-lint-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'deploy/Dockerfile') }}
+          restore-keys: cargo-lint-${{ runner.arch }}-
+      - name: Cache directories writable by the container user (uid 1000)
+        run: mkdir -p "$MINIBOX_TARGET" "$MINIBOX_CARGO_REGISTRY" && chmod -R a+rwX "$MINIBOX_TARGET" "$MINIBOX_CARGO_REGISTRY"
       - name: Formatting and lints (in the dev container)
         run: dev/shell.sh -c 'cargo fmt --all -- --check && cargo clippy --release --all-targets -- -D warnings'
 
@@ -24,8 +44,20 @@ jobs:
           - { arch: arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    env:
+      MINIBOX_TARGET: ${{ github.workspace }}/../cargo-target
+      MINIBOX_CARGO_REGISTRY: ${{ github.workspace }}/../cargo-registry
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.MINIBOX_TARGET }}
+            ${{ env.MINIBOX_CARGO_REGISTRY }}
+          key: cargo-test-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'deploy/Dockerfile') }}
+          restore-keys: cargo-test-${{ matrix.arch }}-
+      - name: Cache directories writable by the container user (uid 1000)
+        run: mkdir -p "$MINIBOX_TARGET" "$MINIBOX_CARGO_REGISTRY" && chmod -R a+rwX "$MINIBOX_TARGET" "$MINIBOX_CARGO_REGISTRY"
       # Ubuntu 24.04 blocks unprivileged user namespaces by default; the sandbox needs them.
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
@@ -34,9 +66,10 @@ jobs:
       - name: All tests (runtime, sandbox unit/escape/functional, service)
         run: dev/test.sh
 
+  # Runs alongside the tests rather than after them: it builds its own images,
+  # so waiting only made the whole check take as long as both in a row.
   e2e:
     name: docker compose e2e (x86_64, ${{ matrix.storage }})
-    needs: test
     strategy:
       fail-fast: false
       matrix:

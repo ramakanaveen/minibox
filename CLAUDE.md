@@ -70,7 +70,7 @@ Implementation notes:
   Escape tests run every attack goal under each layer configuration.
 - `deploy/e2e.sh` runs the docker compose deployment (image target `runtime-demo` = runtime + the demo profiles): 50 jobs on 3 workers, 12 exact v2 profile jobs, a CSV upload job, the tables CSV+Parquet job and a plain script, then a worker is killed mid-job and the job is re-queued, then the example client's smoke test (incl. v2). With `NFS_SERVER`/`NFS_EXPORT` set it puts DATA_DIR on NFSv4 (`docker-compose.nfs.yml`); CI runs both. Locally: an NFS server container needs a volume-backed export with `fsid=0`.
 - Verified on Docker Desktop, arm64, kernel 7.0, Landlock ABI 8.
-- GitHub Actions (`.github/workflows/test.yml`): a lint job (`cargo fmt --check`, `cargo clippy -D warnings`), `dev/test.sh` on x86_64 and arm64 Ubuntu 24.04, then `deploy/e2e.sh` on x86_64.
+- GitHub Actions (`.github/workflows/test.yml`), all five jobs in parallel: a lint job (`cargo fmt --check`, `cargo clippy -D warnings`), `dev/test.sh` on x86_64 and arm64 Ubuntu 24.04, and `deploy/e2e.sh` on x86_64 (local volume, NFS). Runs on branch pushes and PRs, not tags; a newer push cancels a branch's running check (never on main). Lint and test jobs cache Cargo's target dir and registry (`actions/cache`, keyed on `Cargo.lock` + `deploy/Dockerfile`) via `MINIBOX_TARGET` / `MINIBOX_CARGO_REGISTRY`, which `dev/common.sh` mounts instead of the `minibox-target` volume.
 - Code is `rustfmt`-formatted (default settings); run `dev/shell.sh -c 'cargo fmt --all'` before committing.
 
 ## Known limits

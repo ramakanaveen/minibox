@@ -185,4 +185,8 @@ To grow the allow-list, run the workload with `minibox run --learn` and add the 
 
 The Python runtime is managed with `uv` (`runtime/pyproject.toml`, `runtime/uv.lock`).
 
+Found a way out of the sandbox? Please report it privately: see [SECURITY.md](SECURITY.md).
+
+License: MIT ([LICENSE](LICENSE)).
+
 `legacy/v1/` holds the first prototype (a deny-list seccomp filter plus emulated opens), kept for reference.

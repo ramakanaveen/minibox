@@ -7,12 +7,12 @@ Run untrusted code (Python, DuckDB SQL or shell, typically written by an LLM) ov
 A client uploads a Parquet file (or points at one on a NAS share) and submits code. A worker runs that code in a fresh **minibox** sandbox. The client gets back stdout, stderr, `result.json` and any files the job wrote. The code never sees the host, the network, other jobs or the service's credentials.
 
 ```
-client ──HTTP──▶ api (stateless, N replicas) ──▶ Redis queue ──▶ workers (M replicas, one sandbox per job)
-                    └──── shared DATA_DIR: uploads, job dirs ────┘          └─▶ minibox
+client ──HTTP──▶ api (stateless, N replicas)          workers (M replicas, one sandbox per job) ──▶ minibox
+                    └──── shared DATA_DIR: uploads, jobs, queue ────┘
 ```
 
 - **`crates/sandbox`** (`minibox`): the sandbox, a library plus CLI. Its only dependency is `libc`.
-- **`crates/service`** (`boxd`): the HTTP API (axum) and queue workers (Redis).
+- **`crates/service`** (`boxd`): the HTTP API (axum) and the queue workers. The queue lives in the shared `DATA_DIR`, so there's no database, broker or cache to run.
 - **`runtime/`**: the Python environment jobs see (polars, duckdb, pyarrow), installed with `uv`.
 - **`deploy/`**: Dockerfile, docker compose, Kubernetes manifests, the worker seccomp profile and the end-to-end test.
 
@@ -137,9 +137,7 @@ curl -s -H "Authorization: Bearer $KEY" "localhost:8080/v1/jobs/$JOB?wait=30"
 
 | Variable | Default | |
 |---|---|---|
-| `DATA_DIR` | `/data` | Shared storage (volume, PVC or NAS) for uploads and job dirs. |
-| `REDIS_URL` | `redis://127.0.0.1:6379` | |
-| `REDIS_PREFIX` | `mb` | Key prefix. |
+| `DATA_DIR` | `/data` | Shared storage (volume, PVC or NAS) for uploads, job dirs and the queue. Needs atomic rename and `flock` (local disk, NFSv4, CephFS, EFS…). |
 | `BIND` | `0.0.0.0:8080` | API listen address. |
 | `API_KEYS` | (empty = no auth) | Comma-separated bearer tokens. |
 | `MAX_UPLOAD_MB` / `MAX_CODE_KB` / `MAX_INPUTS` / `MAX_QUEUE` | 2048 / 256 / 16 / 10000 | Request limits. |
@@ -156,8 +154,9 @@ curl -s -H "Authorization: Bearer $KEY" "localhost:8080/v1/jobs/$JOB?wait=30"
 ### Scaling
 
 - The API is stateless: run as many replicas as you like.
-- Each worker claims jobs with `BLMOVE` into its own processing list, so a job is never lost. If a worker's heartbeat expires, any other worker's reaper moves its jobs back to the queue.
-- Scale workers on queue length: `docker compose up --scale worker=N`, or KEDA on Kubernetes (`deploy/k8s/keda.yaml`).
+- Each worker claims a job by renaming its queue file into its own folder, so exactly one worker gets it and a job is never lost. If a worker's heartbeat stops, another worker's reaper moves its jobs back to the queue.
+- Idle workers wake instantly for jobs queued on the same host, and within 250 ms across hosts.
+- Scale workers on queue length: `docker compose up --scale worker=N`, or KEDA on Kubernetes (`deploy/k8s/keda.yaml`, which reads `queued` from `/healthz`). A fixed number of workers works too.
 - With `WORKER_SLOTS=1`, the pod's memory and CPU limits are the job's limits. Under memory pressure the kernel kills the job (`oom_score_adj=1000`), not the worker.
 
 ## Deploying
@@ -171,8 +170,8 @@ deploy/e2e.sh        # 50 jobs on 3 workers, then kills a worker mid-job
 
 Worker containers need user namespaces, `mount` and Landlock/seccomp inside. `deploy/worker-seccomp.json` allows exactly that and is regenerated with `minibox docker-seccomp`. With it, workers also run with every capability dropped, `no-new-privileges` and a read-only root. They need `apparmor=unconfined` because Docker's AppArmor profile forbids `mount()` even inside a user namespace.
 
-**Kubernetes**: `deploy/k8s/minibox.yaml` (namespace, API, workers, Redis, NetworkPolicy) and `keda.yaml`. You need:
-- a ReadWriteMany volume for `/data`;
+**Kubernetes**: `deploy/k8s/minibox.yaml` (namespace, API, workers, NetworkPolicy) and `keda.yaml`. You need:
+- a ReadWriteMany volume for `/data` that supports `flock` (NFSv4, CephFS, EFS…; see [operations.md](docs/operations.md#storage));
 - nodes that allow unprivileged user namespaces and have Landlock;
 - the seccomp profile installed on each node.
 
@@ -185,18 +184,18 @@ For protection against kernel exploits, run worker pods under a microVM runtime 
 Linux is required. On macOS everything runs in Docker:
 
 ```bash
-dev/test.sh        # build + all tests (unit, escape suite, functional, service with Redis)
+dev/test.sh        # build + all tests (runtime, unit, escape suite, functional, service)
 dev/shell.sh       # Linux shell; binaries in /home/dev/target/release (or dev/shell.sh -c 'CMD')
 dev/smoke.sh       # (inside dev/shell.sh) Python/SQL/shell jobs over a 1M-row file
 deploy/e2e.sh      # full docker compose deployment test
 ```
 
-CI (`.github/workflows/test.yml`) checks formatting (`cargo fmt`) and lints (`cargo clippy -D warnings`), runs `dev/test.sh` on x86_64 and arm64 Ubuntu 24.04 runners, then `deploy/e2e.sh` on x86_64.
+CI (`.github/workflows/test.yml`) checks formatting (`cargo fmt`) and lints (`cargo clippy -D warnings`), runs `dev/test.sh` on x86_64 and arm64 Ubuntu 24.04 runners, then `deploy/e2e.sh` on x86_64, once on a local volume and once over NFSv4.
 
 Tests:
 - `crates/sandbox/tests/escape.rs`: hostile code. Each attack goal runs under every layer configuration.
 - `crates/sandbox/tests/functional.rs`: real jobs over real Parquet files.
-- `crates/service/tests/service.rs`: API + Redis + workers + sandboxes, including queue races, crash recovery and retention.
+- `crates/service/tests/service.rs`: API + queue + workers + sandboxes, including queue races, crash recovery and retention. The queue's own race tests are in `crates/service/src/queue.rs`.
 - `runtime/tests/`: the SQL runner (pytest, run with `uv`).
 
 To grow the allow-list, run the workload with `minibox run --learn` and add the missing calls to `crates/sandbox/src/seccomp/table.rs`. Then regenerate `deploy/worker-seccomp.json`.

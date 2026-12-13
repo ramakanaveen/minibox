@@ -16,70 +16,83 @@ This document explains how minibox works inside: the service, the queue, and how
 ## The service
 
 ```
-              ┌──────────── shared DATA_DIR (volume / PVC / NAS) ────────────┐
-              │  files/<sha256>.parquet   jobs/<id>/{spec.json, code, out/,  │
-              │                                       report.json}           │
-              └──────▲───────────────────────────────────────▲───────────────┘
-                     │ write uploads, job dirs               │ read inputs, write outputs
-client ──HTTP──▶  boxd api  ──LPUSH──▶  Redis  ──BLMOVE──▶  boxd worker ──spawn──▶ minibox run
-                (stateless, N)          queue + job hashes  (M replicas,          (one sandbox
-                     ▲                         │             WORKER_SLOTS each)     per job)
-                     └────── job status ◀──────┘
+            ┌──────────────── shared DATA_DIR (volume / PVC / NAS) ────────────────┐
+            │  files/<sha256>.parquet    jobs/<id>/{spec.json, status.json, job/,   │
+            │  queue/{pending, claimed,             runs/<attempt>/}               │
+            │         workers}           pins/  locks/                             │
+            └──────▲─────────────────────────────────────────────▲─────────────────┘
+                   │ uploads, job dirs,                          │ claim, read inputs,
+                   │ enqueue, read status                        │ write outputs and status
+client ──HTTP──▶  boxd api                                  boxd worker ──spawn──▶ minibox run
+                (stateless, N)                     (M replicas, WORKER_SLOTS each)  (one sandbox per job)
 ```
+
+There are only two kinds of process and one shared folder. There is no database, broker or cache.
 
 - **`boxd api`:**
   - validates requests;
   - streams uploads to `DATA_DIR/files/` (content-addressed by SHA-256);
   - writes `jobs/<id>/spec.json` plus the code file;
-  - enqueues the job id.
+  - enqueues the job.
 
-  It never runs user code and keeps no state of its own, so you can run any number of replicas behind a load balancer.
-- **`boxd worker`:** claims job ids from Redis and runs each job with the `minibox` CLI. It writes `report.json` and the outputs back into the job directory, then records the outcome in Redis. Before it accepts any work it runs `minibox check` and refuses to start if a layer in `REQUIRED_LAYERS` doesn't work on this host.
+  It never runs user code and keeps no state of its own, so you can run any number of replicas behind a load balancer. Any replica can answer any request.
+- **`boxd worker`:** claims jobs from the queue and runs each one with the `minibox` CLI. It writes `report.json` and the outputs into the job directory, then commits the outcome to the job's `status.json`. Before it accepts any work it runs `minibox check` and refuses to start if a layer in `REQUIRED_LAYERS` doesn't work on this host.
 - **`minibox`:** the sandbox itself, a separate binary whose only dependency is `libc`. The worker runs it with an empty environment, so no service credential can be inherited by a job.
-- **Redis:** holds the queue and one hash per job (status, timestamps, attempts, worker, exit code, error). Job hashes expire after `JOB_TTL_S`.
-- **`DATA_DIR`:** must be the same storage for the API and every worker. Locally that's a Docker volume; on Kubernetes, a ReadWriteMany volume.
+- **`DATA_DIR`:** must be the same storage for the API and every worker. Locally that's a Docker volume; on Kubernetes or OpenShift, a ReadWriteMany volume. It holds uploads, job directories **and the queue**.
 
-`boxd all` runs the API and a worker in one process, which is convenient for development.
+`boxd all` runs the API and a worker in one process. With a local disk, that's a complete standalone deployment.
 
 ## The queue
 
-The queue is a "reliable queue" built from Redis lists. With `REDIS_PREFIX=mb` the keys are:
+The queue is a set of directories and files in `DATA_DIR` (`crates/service/src/queue.rs`):
 
-| Key | Type | |
-|---|---|---|
-| `mb:q:pending` | list | Job ids waiting for a worker. |
-| `mb:q:proc:<worker>` | list | Jobs a worker has claimed and not yet finished. |
-| `mb:job:<id>` | hash | Status and metadata, including `attempt` (the current attempt's token) and `run` (the token of the attempt whose outcome was committed). |
-| `mb:worker:<worker>` | string with TTL | Heartbeat, refreshed every 5 s, expires after 20 s. |
-| `mb:workers` | set | Every worker id seen. |
-| `mb:lock:reaper`, `mb:lock:sweep` | string with TTL | So only one worker at a time runs the reaper or the sweep. |
+| Path | |
+|---|---|
+| `queue/pending/<nanos>-<job id>` | One empty file per job waiting for a worker. Names sort oldest first. |
+| `queue/claimed/<worker>/<nanos>-<job id>` | Jobs a worker has claimed and not finished. |
+| `queue/workers/<worker>` | Heartbeat, rewritten every 5 s. A worker whose file is older than 20 s is dead. |
+| `queue/queue.lock` | Lock for admission (the `MAX_QUEUE` check). |
+| `queue/chores.lock`, `queue/chore-<name>` | So only one worker per interval runs the reaper or the sweep. |
+| `jobs/<id>/status.json` | The job's status fields: `status`, timestamps, `attempts`, `worker`, `attempt` (the current attempt's token), `run` (the token of the attempt whose outcome was committed), `expires_at`. Always replaced whole, atomically (write a temporary file, then rename). |
+| `jobs/<id>/.lock` | Serialises every change to that job. |
 
-**Every state change is a single Lua script** (`queue.rs`), so it's atomic: it either happens completely or not at all, even if a process or connection dies in the middle.
+It relies on two things a POSIX file system guarantees, locally and over NFSv4:
+- **`rename` is atomic.** If several workers rename the same pending file, exactly one succeeds.
+- **`flock` is exclusive** across processes, and across hosts on NFSv4. minibox also takes an in-process lock first, because on NFS Linux emulates `flock` with per-process POSIX locks that don't separate two threads of one process (`fslock.rs`).
 
 | Step | What happens |
 |---|---|
-| **Submit** (`enqueue`) | If `q:pending` already holds `MAX_QUEUE` jobs, refuse (HTTP 429). Otherwise create the hash (`status=queued`), set its expiry, and push the id. Checking and queueing in one step means concurrent submissions can't overshoot the bound. |
-| **Claim** | `BLMOVE q:pending q:proc:<worker> RIGHT LEFT`. A job is always in exactly one list. |
-| **Start** (`start`) | The worker makes a random attempt token. The script skips jobs that already finished (removing them from the worker's list) and jobs whose hash expired; otherwise it increments `attempts` and records `status=running`, `worker` and `attempt=<token>`. |
-| **Finish** (`complete`) | Commits the outcome **only if** `attempt` still equals the caller's token and the job isn't already finished. It also sets `run=<token>` and removes the id from the worker's list, in the same step. A superseded attempt gets `stale` and its outcome is discarded. |
-| **Crash recovery** (`reap`) | Every 10 s, one worker (holding `lock:reaper`) runs the script for each known worker. Inside the script it re-checks that the worker's heartbeat really has expired, then, for each job in that worker's list: drops it if finished or expired; marks it `error` ("worker died N times") if it has used `MAX_ATTEMPTS`; otherwise sets `status=queued` and pushes it to the front of the queue. No other worker can see a job until this decision is made. |
-| **Clean-up** | Once an hour, one worker (holding `lock:sweep`) deletes job directories and temporary uploads older than `JOB_TTL_S`, and uploads not used for `UPLOAD_TTL_DAYS` that no unfinished job has pinned (see [operations.md](operations.md#storage)). |
+| **Submit** (`enqueue`) | Under `queue.lock`: if `MAX_QUEUE` jobs are pending, refuse (HTTP 429). Otherwise write `status.json` (`status=queued`, with its expiry) and create the pending file. Checking and queueing under one lock means concurrent submissions, from any number of API replicas, can't overshoot the bound. |
+| **Claim** | Rename the oldest pending file into `claimed/<worker>/`. Only one worker can win each job. |
+| **Start** (`start`) | The worker makes a random attempt token. Under the job's lock: skip jobs that already finished, expired, or were taken back by the reaper (the claim is gone); otherwise increment `attempts` and record `status=running`, `worker` and `attempt=<token>`. |
+| **Finish** (`complete`) | Under the job's lock: commit the outcome **only if** `attempt` still equals the caller's token and the job isn't already finished, setting `run=<token>`; then remove the claim. The status is written first, so a crash in between leaves a finished job that the reaper drops, never a lost one. A superseded attempt gets `stale` and its outcome is discarded. |
+| **Crash recovery** (`reap`) | Every 10 s, one worker checks every worker with claimed jobs. If its heartbeat is older than 20 s, then for each of its jobs, under that job's lock: drop it if finished or expired; mark it `error` ("worker died N times") if it has used `MAX_ATTEMPTS`; otherwise set `status=queued` and rename it back into `pending/`, keeping its place in line. A job out of attempts is never visible to other workers. |
+| **Clean-up** | Once an hour, one worker deletes job directories and temporary uploads older than `JOB_TTL_S`, uploads not used for `UPLOAD_TTL_DAYS` that no unfinished job has pinned (see [operations.md](operations.md#storage)), and pending entries whose job directory is gone. |
 
-**Execution is at least once.** If a worker dies before committing, the job runs again; if it was only slow (a missed heartbeat), both attempts may run, but only one can commit. Each attempt writes its report and outputs to its own `jobs/<id>/runs/<token>/` directory, and the API serves only the `run` that committed, so results never mix attempts.
+**Waking workers.** An idle slot claims as soon as it learns of a job:
+- A job queued by the same process (`boxd all`) wakes its slots directly.
+- Jobs queued by other processes on the same host are seen through inotify on `queue/pending`, instantly.
+- Across hosts, NFS sends no change notifications, so idle slots also look every 250 ms. That's the most a job waits for an idle worker on another host.
+
+**Clocks.** Heartbeat ages are measured with the file server's clock: the reaper writes a probe file and compares its modification time with each heartbeat's. Clock differences between hosts therefore don't matter. Files are opened before their times are read, which makes NFS revalidate its cached attributes.
+
+**Execution is at least once.** If a worker dies before committing, the job runs again. If it was only slow (a missed heartbeat), both attempts may run, but only one can commit. Each attempt writes its report and outputs to its own `jobs/<id>/runs/<token>/` directory, and the API serves only the `run` that committed, so results never mix attempts.
 
 **Retention:**
-- A job hash expires `JOB_TTL_S` after it was queued, which is also the longest a job may wait.
+- A job expires `JOB_TTL_S` after it was queued (`expires_at`, in milliseconds), which is also the longest a job may wait.
 - The expiry restarts when the job starts, and again when it finishes, so results are kept `JOB_TTL_S` from completion.
-- The job directory's modification time is reset at completion too, for the file sweep.
-- No script recreates an expired hash.
+- Writing `status.json` also updates the job directory's modification time, which the hourly sweep uses.
+- Nothing recreates an expired job: every change first checks the job is live, and locking never recreates a deleted directory.
 
-If a worker is killed mid-job, the job runs again on another worker roughly 20–30 s later: the heartbeat TTL plus the reaper interval. `deploy/e2e.sh` tests exactly this.
+If a worker is killed mid-job, the job runs again on another worker roughly 20–30 s later: the heartbeat TTL plus the reaper interval. `deploy/e2e.sh` tests exactly this, on a local volume and over NFS.
+
+**Limits.** Each operation is a few small file operations, so a queue on NFS handles hundreds of submissions a second, far more than a pool of sandboxes can run. Order is FIFO by submission time; across hosts it's approximately FIFO, as clocks set the names.
 
 ### Inside a worker
 
 A worker process runs three kinds of task:
-- **Slots** (`WORKER_SLOTS`): claim → start → run the sandbox → complete. Each slot is supervised: if it returns an error or panics, it's restarted with exponential backoff (1 s up to 30 s). Redis calls for start and complete are retried with backoff, so a brief Redis outage delays a job instead of killing the slot.
-- **Heartbeat**: its own task, so a slow clean-up can never delay it. On `SIGTERM` the slots stop claiming and finish their current jobs, and the heartbeat keeps going **until they're done**. Otherwise the reaper would decide the worker was dead and hand its running job to another worker.
+- **Slots** (`WORKER_SLOTS`): claim → start → run the sandbox → complete. Each slot is supervised: if it returns an error or panics, it's restarted with exponential backoff (1 s up to 30 s). Start and complete are retried with backoff, so a brief storage outage delays a job instead of killing the slot.
+- **Heartbeat**: its own task, so a slow clean-up can never delay it. On `SIGTERM` the slots stop claiming and finish their current jobs, and the heartbeat keeps going **until they're done**. Otherwise the reaper would decide the worker was dead and hand its running job to another worker. A cleanly stopped worker then deletes its heartbeat file.
 - **Chores**: the reaper and the hourly sweep (supervised as well).
 
 ## A job's life
@@ -108,7 +121,7 @@ A worker process runs three kinds of task:
 
      It uses an outer timeout of T + 60 s as a backstop. For SQL jobs, the input names follow the command in submission order, so the runner knows which input is `data`.
 4. **Record:** the worker saves minibox's JSON report as `runs/<token>/report.json`. It maps the run's status to the job status: exited 0 → `succeeded`; non-zero exit or signal → `failed`; `timeout` → `timeout`; setup error → `error`. It then commits the outcome with `complete`. If that commits, it releases the job's upload pins; if the attempt was stale, it deletes its own run directory.
-5. **Read:** `GET /v1/jobs/{id}` merges the Redis hash with the committed run's `report.json` and `out/result.json`.
+5. **Read:** `GET /v1/jobs/{id}` (on any API replica) merges `status.json` with the committed run's `report.json` and `out/result.json`.
 
 ## Inside one sandbox
 
@@ -232,7 +245,8 @@ The Sentry is an independent check on the filesystem: even if a bug let the job 
 | `crates/service/src/api.rs` | HTTP routes and auth. |
 | `crates/service/src/model.rs` | Request validation and job kinds. |
 | `crates/service/src/store.rs` | `DATA_DIR` layout, uploads, sweep. |
-| `crates/service/src/queue.rs` | Redis reliable queue, heartbeat, reaper. |
+| `crates/service/src/queue.rs` | The job queue on `DATA_DIR`: admission, claims, attempts, heartbeats, reaper. |
+| `crates/service/src/fslock.rs` | Locks that work across threads, processes and hosts (`flock` plus an in-process mutex). |
 | `crates/service/src/worker.rs` | Worker slots and chores. |
 | `crates/service/src/sandbox.rs` | Building `minibox` arguments, parsing reports, layer check. |
 | `runtime/sql_runner.py` | The DuckDB runner for `kind: sql`. |

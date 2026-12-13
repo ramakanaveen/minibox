@@ -103,7 +103,7 @@ async fn health(State(st): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
         .queue
         .depth()
         .await
-        .map_err(|e| err(StatusCode::SERVICE_UNAVAILABLE, format!("redis: {e}")))?;
+        .map_err(|e| err(StatusCode::SERVICE_UNAVAILABLE, format!("queue: {e}")))?;
     Ok(Json(json!({ "ok": true, "queued": depth })))
 }
 
@@ -234,7 +234,7 @@ async fn job_status(
     let mut out = json!({ "job_id": id });
     for (k, v) in &fields {
         out[k] = match k.as_str() {
-            "attempt" | "run" => continue, // internal: which attempt's files are the result
+            "attempt" | "run" | "expires_at" => continue, // internal
             "created_at" | "started_at" | "finished_at" | "attempts" | "exit_code"
             | "duration_ms" => v.parse::<i64>().map(Value::from).unwrap_or(Value::Null),
             _ => Value::from(v.as_str()),
@@ -330,7 +330,7 @@ pub async fn serve(
     }
     let store = Store::new(settings.data_dir.clone());
     store.init().await?;
-    let queue = Queue::connect(&settings.redis_url, &settings.prefix, settings.job_ttl_s).await?;
+    let queue = Queue::open(&settings.data_dir, settings.job_ttl_s)?;
     let state = Arc::new(AppState {
         settings: settings.clone(),
         store,

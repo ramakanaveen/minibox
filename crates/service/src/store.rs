@@ -9,14 +9,17 @@
 //!                               deleting uploads (striped by the id's first byte)
 //! tmp/                          uploads in progress
 //! jobs/<id>/spec.json           the validated job
+//! jobs/<id>/status.json         its status (written by the queue, see queue.rs)
 //! jobs/<id>/job/<code file>     the submitted code
-//! jobs/<id>/runs/<attempt>/     one directory per attempt; the job's `run` field in
-//!     report.json, out/         Redis names the one whose results count
+//! jobs/<id>/runs/<attempt>/     one directory per attempt; the status's `run`
+//!     report.json, out/         field names the one whose results count
+//! queue/                        the job queue (see queue.rs)
 //! ```
 //!
-//! The locks are advisory `flock`s on files in DATA_DIR, so they work across every
-//! process on a host. When DATA_DIR is a network filesystem shared by several
-//! hosts, it must support `flock` (NFSv4 and most cloud file services do).
+//! The locks are advisory `flock`s on files in DATA_DIR plus an in-process
+//! mutex (see fslock.rs), so they work across threads, processes and hosts.
+//! When DATA_DIR is a network filesystem shared by several hosts, it must
+//! support `flock` (NFSv4 and most cloud file services do).
 
 use crate::model::{valid_file_id, valid_job_id, JobSpec};
 
@@ -89,15 +92,10 @@ impl Store {
         file_id: &str,
         f: impl FnOnce() -> std::io::Result<T>,
     ) -> std::io::Result<T> {
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(root.join("locks").join(format!("{}.lock", &file_id[..2])))?;
-        lock.lock()?;
-        let r = f();
-        let _ = lock.unlock();
-        r
+        crate::fslock::locked(
+            &root.join("locks").join(format!("{}.lock", &file_id[..2])),
+            f,
+        )
     }
 
     /// Pin the uploads a job reads, so they can't expire before the job

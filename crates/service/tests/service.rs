@@ -1,6 +1,6 @@
-//! End-to-end tests of the service: API router + Redis queue + workers +
-//! real sandboxes. Needs Linux, the minibox binary and Redis: run via
-//! `dev/test.sh`, which starts Redis and sets REDIS_URL.
+//! End-to-end tests of the service: API router + file queue + workers +
+//! real sandboxes. Needs Linux and the minibox binary: run via `dev/test.sh`.
+//! Each test gets its own DATA_DIR, so tests are fully isolated.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -53,17 +53,14 @@ fn minibox_bin() -> PathBuf {
 }
 
 async fn env_with(with_worker: bool, tweak: impl FnOnce(&mut Settings)) -> Env {
-    let url = std::env::var("REDIS_URL").expect("REDIS_URL not set: run the tests via dev/test.sh");
     let tag = uuid::Uuid::new_v4().simple().to_string();
     let dir = std::env::temp_dir().join(format!("boxd-test-{tag}"));
-    let mut s = Settings::for_tests(dir.clone(), url, format!("t{}", &tag[..12]), minibox_bin());
+    let mut s = Settings::for_tests(dir.clone(), minibox_bin());
     tweak(&mut s);
     let settings = Arc::new(s);
     let store = Store::new(dir.clone());
     store.init().await.unwrap();
-    let queue = Queue::connect(&settings.redis_url, &settings.prefix, settings.job_ttl_s)
-        .await
-        .unwrap();
+    let queue = Queue::open(&dir, settings.job_ttl_s).unwrap();
     let app = router(Arc::new(AppState {
         settings: settings.clone(),
         store,
@@ -268,14 +265,15 @@ def attempt(label, f):
     try: print("ESCAPED", label, repr(f())[:100])
     except BaseException as ex: print("BLOCKED", label, repr(ex)[:100])
 attempt("data-dir", lambda: os.listdir({data_dir:?}))
-attempt("redis", lambda: socket.create_connection(("127.0.0.1", 6379), timeout=2))
+attempt("queue", lambda: open({data_dir:?} + "/queue/pending/x", "w"))
+attempt("loopback", lambda: socket.create_connection(("127.0.0.1", 8080), timeout=2))
 attempt("env-key", lambda: os.environ["API_KEYS"])
 attempt("write-input", lambda: open("/job/main.py", "w"))
 "#
     );
     let v = e.run(json!({ "kind": "python", "code": code })).await;
     let out = v["stdout"].as_str().unwrap();
-    assert_eq!(out.matches("BLOCKED").count(), 4, "{v}");
+    assert_eq!(out.matches("BLOCKED").count(), 5, "{v}");
     assert!(!out.contains("ESCAPED"));
 }
 
@@ -398,20 +396,12 @@ async fn jobs_of_a_dead_worker_are_requeued() {
         .await;
     let id = v["job_id"].as_str().unwrap().to_string();
     // A worker claims the job and dies without a heartbeat.
-    let mut conn = e.queue.blocking_conn().await.unwrap();
     let claimed = e
         .queue
-        .claim(&mut conn, "dead-worker", std::time::Duration::from_secs(1))
+        .claim("dead-worker", std::time::Duration::from_secs(1))
         .await
         .unwrap();
     assert_eq!(claimed.as_deref(), Some(id.as_str()));
-    let mut c = conn.clone();
-    let _: () = redis::cmd("SADD")
-        .arg(format!("{}:workers", e.settings.prefix))
-        .arg("dead-worker")
-        .query_async(&mut c)
-        .await
-        .unwrap();
     assert_eq!(e.queue.depth().await.unwrap(), 0);
     assert_eq!(e.queue.reap(3).await.unwrap(), vec![id.clone()]);
     assert_eq!(e.queue.depth().await.unwrap(), 1);
@@ -432,15 +422,8 @@ async fn too_many_crashes_fail_the_job() {
     let (_, v) = e.submit(json!({ "kind": "shell", "code": "true" })).await;
     let id = v["job_id"].as_str().unwrap().to_string();
     e.queue.set(&id, &[("attempts", "3".into())]).await.unwrap();
-    let mut conn = e.queue.blocking_conn().await.unwrap();
     e.queue
-        .claim(&mut conn, "dead-2", std::time::Duration::from_secs(1))
-        .await
-        .unwrap();
-    let _: () = redis::cmd("SADD")
-        .arg(format!("{}:workers", e.settings.prefix))
-        .arg("dead-2")
-        .query_async(&mut conn)
+        .claim("dead-2", std::time::Duration::from_secs(1))
         .await
         .unwrap();
     assert!(e.queue.reap(3).await.unwrap().is_empty());
@@ -560,30 +543,28 @@ async fn queued_job(e: &Env) -> String {
     v["job_id"].as_str().unwrap().to_string()
 }
 
+/// The worker's heartbeat stops.
 async fn mark_dead(e: &Env, worker: &str) {
-    let mut c = e.queue.blocking_conn().await.unwrap();
-    let _: () = redis::cmd("SADD")
-        .arg(format!("{}:workers", e.settings.prefix))
-        .arg(worker)
-        .query_async(&mut c)
-        .await
-        .unwrap();
-    let _: () = redis::cmd("DEL")
-        .arg(format!("{}:worker:{worker}", e.settings.prefix))
-        .query_async(&mut c)
-        .await
-        .unwrap();
+    let _ = std::fs::remove_file(e.dir.join("queue").join("workers").join(worker));
+    assert!(!e.queue.alive(worker).await.unwrap());
+}
+
+/// The entries of jobs `worker` has claimed.
+fn claimed(e: &Env, worker: &str) -> Vec<PathBuf> {
+    std::fs::read_dir(e.dir.join("queue").join("claimed").join(worker))
+        .map(|rd| rd.flatten().map(|d| d.path()).collect())
+        .unwrap_or_default()
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn reaper_never_replays_a_finished_job() {
     let e = env_with(false, |_| {}).await;
     let id = queued_job(&e).await;
-    let mut conn = e.queue.blocking_conn().await.unwrap();
     e.queue
-        .claim(&mut conn, "w1", std::time::Duration::from_secs(1))
+        .claim("w1", std::time::Duration::from_secs(1))
         .await
         .unwrap();
+    let entry = claimed(&e, "w1").pop().unwrap();
     assert_eq!(
         e.queue
             .start(&id, "w1", "a".repeat(32).as_str())
@@ -591,8 +572,8 @@ async fn reaper_never_replays_a_finished_job() {
             .unwrap(),
         Start::Run { attempts: 1 }
     );
-    // The outcome is committed, then the worker "dies" with the id still in its list
-    // (the old code's crash window between writing the status and acknowledging).
+    // The outcome is committed, then the worker "dies" with the job still
+    // claimed (a crash between writing the status and removing the claim).
     assert_eq!(
         e.queue
             .complete(
@@ -605,12 +586,7 @@ async fn reaper_never_replays_a_finished_job() {
             .unwrap(),
         Complete::Committed
     );
-    let _: () = redis::cmd("LPUSH")
-        .arg(e.queue.processing_key("w1"))
-        .arg(&id)
-        .query_async(&mut conn)
-        .await
-        .unwrap();
+    std::fs::write(&entry, b"").unwrap();
     mark_dead(&e, "w1").await;
     assert!(
         e.queue.reap(3).await.unwrap().is_empty(),
@@ -627,12 +603,11 @@ async fn reaper_never_replays_a_finished_job() {
 #[tokio::test(flavor = "multi_thread")]
 async fn reaper_never_exposes_an_exhausted_job_to_workers() {
     let e = env_with(false, |s| s.max_queue = 1000).await;
-    let mut conn = e.queue.blocking_conn().await.unwrap();
     let mut ids = Vec::new();
     for _ in 0..50 {
         let id = queued_job(&e).await;
         e.queue
-            .claim(&mut conn, "dead", std::time::Duration::from_secs(1))
+            .claim("dead", std::time::Duration::from_secs(1))
             .await
             .unwrap();
         e.queue.set(&id, &[("attempts", "3".into())]).await.unwrap();
@@ -640,13 +615,12 @@ async fn reaper_never_exposes_an_exhausted_job_to_workers() {
     }
     mark_dead(&e, "dead").await;
     // A competing worker claims as fast as it can while the reaper runs.
-    let q = e.queue.clone();
+    let q = Queue::open(&e.dir, e.settings.job_ttl_s).unwrap(); // another process
     let claimer = tokio::spawn(async move {
-        let mut c = q.blocking_conn().await.unwrap();
         let mut got = Vec::new();
         for _ in 0..200 {
             if let Some(id) = q
-                .claim(&mut c, "rival", std::time::Duration::from_millis(10))
+                .claim("rival", std::time::Duration::from_millis(10))
                 .await
                 .unwrap()
             {
@@ -671,9 +645,8 @@ async fn a_superseded_attempt_cannot_overwrite_the_result() {
     let e = env_with(false, |_| {}).await;
     let id = queued_job(&e).await;
     let (a, b) = ("a".repeat(32), "b".repeat(32));
-    let mut conn = e.queue.blocking_conn().await.unwrap();
     e.queue
-        .claim(&mut conn, "slow", std::time::Duration::from_secs(1))
+        .claim("slow", std::time::Duration::from_secs(1))
         .await
         .unwrap();
     assert_eq!(
@@ -684,7 +657,7 @@ async fn a_superseded_attempt_cannot_overwrite_the_result() {
     mark_dead(&e, "slow").await;
     assert_eq!(e.queue.reap(3).await.unwrap(), vec![id.clone()]);
     e.queue
-        .claim(&mut conn, "fast", std::time::Duration::from_secs(1))
+        .claim("fast", std::time::Duration::from_secs(1))
         .await
         .unwrap();
     assert_eq!(
@@ -763,23 +736,14 @@ async fn queue_bound_holds_under_concurrent_submissions() {
 #[tokio::test(flavor = "multi_thread")]
 async fn job_retention_counts_from_completion() {
     let e = env_with(false, |s| s.job_ttl_s = 2).await;
-    let mut conn = e.queue.blocking_conn().await.unwrap();
-    let ttl = |id: String| {
-        let q = e.queue.clone();
-        async move {
-            let mut c = q.blocking_conn().await.unwrap();
-            redis::cmd("TTL")
-                .arg(q.job_key(&id))
-                .query_async::<i64>(&mut c)
-                .await
-                .unwrap()
-        }
+    let expires_in = |f: &boxd::queue::Fields| {
+        f["expires_at"].parse::<i64>().unwrap() - boxd::queue::now_ms() as i64
     };
     // Queued too long: it expires, and nothing brings it back.
     let stale = queued_job(&e).await;
     tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
     e.queue
-        .claim(&mut conn, "w", std::time::Duration::from_secs(1))
+        .claim("w", std::time::Duration::from_secs(1))
         .await
         .unwrap();
     assert_eq!(
@@ -793,12 +757,12 @@ async fn job_retention_counts_from_completion() {
         .unwrap());
     assert!(
         e.queue.get(&stale).await.unwrap().is_none(),
-        "an expired job is never recreated (without a TTL)"
+        "an expired job is never brought back"
     );
     // Finished after waiting: kept for the full TTL from completion.
     let id = queued_job(&e).await;
     e.queue
-        .claim(&mut conn, "w", std::time::Duration::from_secs(1))
+        .claim("w", std::time::Duration::from_secs(1))
         .await
         .unwrap();
     e.queue.start(&id, "w", &"d".repeat(32)).await.unwrap();
@@ -807,10 +771,10 @@ async fn job_retention_counts_from_completion() {
         .complete(&id, "w", &"d".repeat(32), &[("status", "succeeded".into())])
         .await
         .unwrap();
-    assert_eq!(
-        ttl(id.clone()).await,
-        2,
-        "the TTL restarts when the result exists"
+    let f = e.queue.get(&id).await.unwrap().unwrap();
+    assert!(
+        (1900..=2000).contains(&expires_in(&f)),
+        "the TTL restarts when the result exists: {f:?}"
     );
 }
 
@@ -822,7 +786,6 @@ async fn graceful_shutdown_keeps_the_heartbeat_until_jobs_finish() {
         .await;
     let id = v["job_id"].as_str().unwrap().to_string();
     let w = Arc::new(Worker::new(e.settings.clone()).await.unwrap());
-    let beat = format!("{}:worker:{}", e.settings.prefix, w.id);
     let (tx, rx) = watch::channel(false);
     let run = tokio::spawn(w.clone().run(rx));
     for _ in 0..50 {
@@ -833,17 +796,15 @@ async fn graceful_shutdown_keeps_the_heartbeat_until_jobs_finish() {
     }
     tx.send(true).unwrap(); // SIGTERM while the job runs
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    let mut c = e.queue.blocking_conn().await.unwrap();
-    let alive: bool = redis::cmd("EXISTS")
-        .arg(&beat)
-        .query_async(&mut c)
-        .await
-        .unwrap();
     assert!(
-        alive,
+        e.queue.alive(&w.id).await.unwrap(),
         "still heartbeating while finishing its job, so the reaper leaves it alone"
     );
     run.await.unwrap().unwrap();
+    assert!(
+        !e.queue.alive(&w.id).await.unwrap(),
+        "a cleanly stopped worker is forgotten"
+    );
     let v = e.wait(&id).await;
     assert_eq!(
         (

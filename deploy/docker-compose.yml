@@ -1,4 +1,5 @@
-# Local deployment: Redis, the API and N workers sharing one data volume.
+# Local deployment: the API and N workers sharing one data volume, which also
+# holds the job queue. There is no other component.
 #
 #   docker compose -f deploy/docker-compose.yml up -d --build --scale worker=3
 #   curl localhost:8080/healthz
@@ -15,22 +16,14 @@ x-common: &common
   image: minibox:latest
   restart: unless-stopped
   environment: &env
-    REDIS_URL: redis://redis:6379
     DATA_DIR: /data
     API_KEYS: ${API_KEYS:-dev-key-change-me}
     UPLOAD_TTL_DAYS: ${UPLOAD_TTL_DAYS:-7}   # delete uploads unused for this long; 0 = keep forever
     RUST_LOG: info
   volumes:
     - data:/data
-  depends_on:
-    - redis
 
 services:
-  redis:
-    image: redis:7.4-alpine
-    command: ["redis-server", "--save", "", "--appendonly", "yes"]
-    restart: unless-stopped
-
   api:
     <<: *common
     command: ["api"]
@@ -66,5 +59,6 @@ services:
     # volumes: [ "data:/data", "/mnt/nas:/share:ro" ]
     stop_grace_period: 5m          # let running jobs finish on scale-down
 
+# To put the data volume on NFS instead, add -f docker-compose.nfs.yml.
 volumes:
   data:

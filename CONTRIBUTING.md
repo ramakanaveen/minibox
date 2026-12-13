@@ -15,7 +15,7 @@ dev/shell.sh                    # a Linux shell; binaries end up in /home/dev/ta
 deploy/e2e.sh                   # the docker compose deployment, end to end
 ```
 
-On a Linux host with user namespaces and Landlock you can also run `cargo test` directly, with a local `redis-server` and `REDIS_URL` set.
+On a Linux host with user namespaces and Landlock you can also run `cargo test` directly. No services are needed: each service test gets its own temporary `DATA_DIR`, which also holds its queue.
 
 Formatting and lints (CI fails on either):
 
@@ -52,7 +52,7 @@ dev/shell.sh -c 'cargo clippy --release --all-targets -- -D warnings'    # lint
 | Unit | `src/**` (`#[cfg(test)]`) | Pure logic: BPF generation (with a small BPF interpreter), path rules, validation, report JSON. |
 | Escape | `crates/sandbox/tests/escape.rs` | Hostile code against the real sandbox. |
 | Functional | `crates/sandbox/tests/functional.rs` | Real Python, SQL and shell jobs over real Parquet files. |
-| Service | `crates/service/tests/service.rs` | API router + real Redis + real workers + real sandboxes: queue races, crash recovery, retention, graceful shutdown. |
+| Service | `crates/service/tests/service.rs`, unit tests in `queue.rs` and `fslock.rs` | API router + the file queue + real workers + real sandboxes: claim and admission races across processes, crash recovery, retention, graceful shutdown. |
 | Runtime | `runtime/tests/` | The SQL runner: input order, view names, exact values, streaming (pytest via `uv`; `dev/test.sh` runs it first). |
 | End to end | `deploy/e2e.sh` | The compose deployment: 50 jobs on 3 workers, a killed worker, the example client. |
 

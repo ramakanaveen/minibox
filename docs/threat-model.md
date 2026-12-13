@@ -2,7 +2,7 @@
 
 ## What we protect
 
-- **The host and the worker**: files, processes, credentials (Redis URL, API keys, cloud metadata) and the network.
+- **The host and the worker**: files, processes, credentials (API keys, cloud metadata), the shared `DATA_DIR` (uploads, other jobs, the queue) and the network.
 - **Other jobs**: their inputs, code and outputs, which share `DATA_DIR`.
 - **The service's availability**: one job must not starve or crash the others.
 
@@ -20,7 +20,7 @@ Every goal below is tested in `crates/sandbox/tests/escape.rs` with all layers o
 |---|---|
 | Read host files or other jobs' data | Mount namespace + private root; Landlock; Sentry (opens resolved `RESOLVE_IN_ROOT` in the job's root) |
 | Write outside `/work` and `/tmp` | Read-only binds; Landlock; Sentry (writes must land on the job's tmpfs) |
-| Reach the network (Redis, cloud metadata, internet) | Empty network namespace; seccomp (AF_UNIX only); Landlock (no TCP) |
+| Reach the network (the API, cloud metadata, internet) | Empty network namespace; seccomp (AF_UNIX only); Landlock (no TCP) |
 | See, signal or trace host processes | PID namespace; Landlock signal scoping; seccomp (`ptrace`, `pidfd_*`, `process_vm_*`, `kcmp`) |
 | Read the worker's environment or arguments | Supervisor runs minibox with an empty environment; init scrubs its inherited argv/env and is non-dumpable; `/proc` is off by default |
 | Gain privileges | Unprivileged user namespace; all capabilities dropped and securebits locked; `no_new_privs` |
@@ -37,7 +37,7 @@ Every goal below is tested in `crates/sandbox/tests/escape.rs` with all layers o
 - **Side channels.** Timing, cache and speculative-execution attacks between jobs on the same machine are not addressed. Use dedicated nodes for tenants who must not share hardware.
 - **Results are attacker-controlled.** stdout, `result.json` and output files come from the job. Treat them as data, never as instructions, especially before feeding them to an LLM.
 - **Availability within limits.** A job can use its full CPU, memory and time budget. Size `WORKER_SLOTS` and the container limits accordingly.
-- **Redis and the API.** Static API keys and a Redis without authentication must be protected by network policy (see `deploy/k8s/minibox.yaml`) or a managed Redis with auth and TLS.
+- **`DATA_DIR` and the API.** The queue, job status and results live in `DATA_DIR`. Anything that can write to it (outside the sandbox) can queue jobs or change results, so mount it only into the API and workers. Jobs themselves can't reach it: their view holds only their own inputs, code and scratch space. Static API keys must be kept secret and the API put behind TLS.
 
 ## Supervisor attack surface
 

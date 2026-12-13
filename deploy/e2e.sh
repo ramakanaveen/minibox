@@ -1,11 +1,16 @@
 #!/bin/bash
 # End-to-end check of the docker compose deployment: build, start 3 workers,
 # run 50 jobs over a 1M-row file, kill a worker mid-job. Needs docker + python3.
+# With NFS_SERVER (and NFS_EXPORT) set, the data volume and queue are on NFS.
 set -euo pipefail
 cd "$(dirname "$0")"
 export API_KEYS=e2e-key API_PORT=${API_PORT:-18080} PROJECT=minibox-e2e
 export API=http://localhost:$API_PORT
 DC=(docker compose -p "$PROJECT" -f docker-compose.yml)
+if [ -n "${NFS_SERVER:-}" ]; then
+  DC+=(-f docker-compose.nfs.yml)
+  echo "== data volume on NFS: $NFS_SERVER:${NFS_EXPORT:-/srv/minibox}"
+fi
 TMP=$(mktemp -d)
 cleanup() { "${DC[@]}" down -v >/dev/null 2>&1 || true; rm -rf "$TMP"; }
 trap cleanup EXIT

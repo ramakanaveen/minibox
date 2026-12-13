@@ -1,12 +1,12 @@
 # Multi-stage image for minibox.
-#   dev     - Rust toolchain + Python runtime + redis, used by dev/shell.sh and dev/test.sh
+#   dev     - Rust toolchain + Python runtime, used by dev/shell.sh and dev/test.sh
 #   build   - compiles the release binaries
 #   runtime - slim image that runs `boxd api` or `boxd worker`
 
 # ---- Python environment that sandboxed jobs see (/opt/runtime) -------------
 FROM rust:1-bookworm AS dev
 RUN apt-get update \
- && apt-get install -y --no-install-recommends python3 redis-server curl \
+ && apt-get install -y --no-install-recommends python3 curl \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=ghcr.io/astral-sh/uv:0.5.11 /uv /uvx /usr/local/bin/
 ENV UV_PYTHON_PREFERENCE=only-system \

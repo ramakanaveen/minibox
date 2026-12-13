@@ -292,7 +292,7 @@ mod tests {
     use super::*;
 
     fn settings() -> Settings {
-        Settings::for_tests("/d".into(), "redis://x".into(), "t".into(), "/m".into())
+        Settings::for_tests("/d".into(), "/m".into())
     }
     fn fid(c: char) -> String {
         std::iter::repeat_n(c, 64).collect()

@@ -31,16 +31,29 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Kernel and LSMs
         run: uname -a && cat /sys/kernel/security/lsm && echo
-      - name: All tests (sandbox unit/escape/functional + service with Redis)
+      - name: All tests (runtime, sandbox unit/escape/functional, service)
         run: dev/test.sh
 
   e2e:
-    name: docker compose e2e (x86_64)
+    name: docker compose e2e (x86_64, ${{ matrix.storage }})
     needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        storage: [local volume, nfs]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      # The queue and its locks then run over a real NFSv4 mount (flock, rename, attribute caching).
+      - name: NFSv4 server on the runner
+        if: matrix.storage == 'nfs'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q nfs-kernel-server
+          sudo mkdir -p /srv/minibox && sudo chown 1000:1000 /srv/minibox
+          echo '/srv/minibox *(rw,sync,no_subtree_check,insecure,fsid=0)' | sudo tee /etc/exports
+          sudo exportfs -ra && sudo systemctl restart nfs-kernel-server
+          printf 'NFS_SERVER=127.0.0.1\nNFS_EXPORT=/\n' >> "$GITHUB_ENV"
       - name: 50 jobs on 3 workers, then kill a worker mid-job
         run: deploy/e2e.sh

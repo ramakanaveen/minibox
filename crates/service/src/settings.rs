@@ -5,12 +5,9 @@ use std::path::PathBuf;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// Shared storage for uploads and job directories (a volume, PVC or NAS
-    /// mount visible to the API and every worker).
+    /// Shared storage for uploads, job directories and the queue (a volume,
+    /// PVC or NAS mount visible to the API and every worker).
     pub data_dir: PathBuf,
-    pub redis_url: String,
-    /// Prefix for every Redis key (lets several deployments, or tests, share one Redis).
-    pub prefix: String,
     pub bind: String,
     /// Accepted bearer tokens. Empty = no auth (development only; logged loudly).
     pub api_keys: Vec<String>,
@@ -58,8 +55,6 @@ impl Settings {
     pub fn from_env() -> Result<Settings> {
         let s = Settings {
             data_dir: var("DATA_DIR").unwrap_or_else(|| "/data".into()).into(),
-            redis_url: var("REDIS_URL").unwrap_or_else(|| "redis://127.0.0.1:6379".into()),
-            prefix: var("REDIS_PREFIX").unwrap_or_else(|| "mb".into()),
             bind: var("BIND").unwrap_or_else(|| "0.0.0.0:8080".into()),
             api_keys: var("API_KEYS")
                 .map(|v| {
@@ -117,27 +112,13 @@ impl Settings {
                 bail!("REQUIRED_LAYERS: unknown layer {l:?}");
             }
         }
-        if !self
-            .prefix
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            bail!("REDIS_PREFIX may only contain letters, digits, - and _");
-        }
         Ok(())
     }
 
     /// Defaults for tests: everything local, no auth.
-    pub fn for_tests(
-        data_dir: PathBuf,
-        redis_url: String,
-        prefix: String,
-        minibox_bin: PathBuf,
-    ) -> Settings {
+    pub fn for_tests(data_dir: PathBuf, minibox_bin: PathBuf) -> Settings {
         Settings {
             data_dir,
-            redis_url,
-            prefix,
             bind: "127.0.0.1:0".into(),
             api_keys: Vec::new(),
             max_upload_bytes: 64 << 20,
@@ -172,21 +153,18 @@ mod tests {
 
     #[test]
     fn rejects_bad_values() {
-        let mut s = Settings::for_tests("/d".into(), "redis://x".into(), "t".into(), "/m".into());
+        let mut s = Settings::for_tests("/d".into(), "/m".into());
         assert!(s.validate().is_ok());
         s.required_layers.push("magic".into());
         assert!(s.validate().is_err());
         s.required_layers.pop();
-        s.prefix = "a:b".into();
-        assert!(s.validate().is_err());
-        s.prefix = "ok".into();
         s.default_timeout_s = 999;
         assert!(s.validate().is_err());
     }
 
     #[test]
     fn upload_ttl() {
-        let mut s = Settings::for_tests("/d".into(), "redis://x".into(), "t".into(), "/m".into());
+        let mut s = Settings::for_tests("/d".into(), "/m".into());
         s.upload_ttl_days = 3;
         assert_eq!(
             s.upload_ttl(),

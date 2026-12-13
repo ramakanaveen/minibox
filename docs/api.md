@@ -26,7 +26,7 @@ Liveness and queue depth.
 200 {"ok": true, "queued": 3}
 ```
 
-Returns `503 {"error": "redis: ..."}` when Redis is unreachable.
+`queued` is the number of jobs waiting for a worker; autoscalers can read it (see `deploy/k8s/keda.yaml`). Returns `503 {"error": "queue: ..."}` when the shared storage that holds the queue can't be read.
 
 ## `POST /v1/files`
 

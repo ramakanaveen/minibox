@@ -222,8 +222,7 @@ mod tests {
 
     #[test]
     fn args_for_a_job() {
-        let mut s =
-            Settings::for_tests("/data".into(), "redis://x".into(), "t".into(), "/m".into());
+        let mut s = Settings::for_tests("/data".into(), "/m".into());
         let store = Store::new("/data".into());
         let id = uuid::Uuid::new_v4().to_string();
         let fid = "a".repeat(64);

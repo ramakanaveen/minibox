@@ -318,7 +318,7 @@ pub const X86_LEGACY_NAMES: &[&str] = &[
 
 /// What the *worker container* needs on top of the job allow-list: building
 /// sandboxes (namespaces, mounts, Landlock, seccomp), running the supervisor,
-/// and the worker's own networking to Redis.
+/// and the worker's own sockets (tokio, and the API when run as `boxd all`).
 pub const WORKER_EXTRA_NAMES: &[&str] = &[
     "clone",
     "clone3",

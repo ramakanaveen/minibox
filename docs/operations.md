@@ -50,8 +50,7 @@ curl localhost:8080/healthz
 ```
 
 What the compose file sets up:
-- **Redis** with append-only persistence, so queued jobs survive a Redis restart.
-- **One shared `data` volume** mounted at `/data` in the API and every worker.
+- **One shared `data` volume** mounted at `/data` in the API and every worker. It holds uploads, results and the job queue; there is no other component.
 - **API container:** read-only root, all capabilities dropped, `no-new-privileges`.
 - **Worker containers:**
   - read-only root, all capabilities dropped, `no-new-privileges`;
@@ -65,25 +64,26 @@ To use a NAS share, mount it read-only into the workers and set `SHARE_ROOT`. Th
 
 `deploy/e2e.sh` brings up this exact deployment, runs 50 jobs on 3 workers, and kills a worker mid-job.
 
+To put the data volume on NFS, as a multi-host deployment would, add `-f deploy/docker-compose.nfs.yml` and set `NFS_SERVER` and `NFS_EXPORT`. `deploy/e2e.sh` does this when `NFS_SERVER` is set, and CI runs it against a real NFSv4 server.
+
 ## Kubernetes
 
 `deploy/k8s/minibox.yaml` contains:
 - a namespace, Secret and ConfigMap;
-- a ReadWriteMany PVC;
-- Redis;
+- a ReadWriteMany PVC (uploads, results and the queue);
 - the API Deployment and Service;
 - the worker Deployment;
-- a NetworkPolicy that lets workers reach only Redis and DNS.
+- a NetworkPolicy that gives workers no network at all: they only use the shared volume, which the node mounts.
 
-`deploy/k8s/keda.yaml` scales workers on queue length.
+`deploy/k8s/keda.yaml` scales workers on queue length (KEDA, or the Custom Metrics Autoscaler on OpenShift). It reads `queued` from the API's `/healthz`.
 
 Before you apply them:
 
 1. **Image:** build and push `deploy/Dockerfile --target runtime`, then replace `registry.example.com/minibox:latest`.
-2. **Storage:** set `storageClassName` to a ReadWriteMany class (NFS, EFS, Filestore, CephFS…).
+2. **Storage:** set `storageClassName` to a ReadWriteMany class with working `flock` and atomic rename: NFSv4, EFS, Filestore, CephFS, Azure Files NFS… (see [Storage](#storage)).
 3. **Seccomp profile:** install `deploy/worker-seccomp.json` on every node as `/var/lib/kubelet/seccomp/minibox-worker.json`, using a DaemonSet or the Security Profiles Operator.
 4. **Nodes:** make sure they meet the [host requirements](#host-requirements). Workers on a node that doesn't will log the missing layer and exit.
-5. **Secrets:** replace the API keys in the Secret, and use a managed Redis with auth and TLS in production.
+5. **Secrets:** replace the API keys in the Secret.
 
 **Stronger isolation:** run workers under a microVM runtime by uncommenting `runtimeClassName: kata`. Each worker pod then has its own kernel, so even a kernel exploit only reaches a throwaway VM. gVisor as the pod runtime doesn't currently provide Landlock or seccomp user notification, so workers would refuse to start on it unless you relax `REQUIRED_LAYERS`.
 
@@ -92,7 +92,7 @@ Before you apply them:
 - **Keep `WORKER_SLOTS=1`.** The worker container's memory and CPU limits then *are* the job's limits, and an out-of-memory job only kills itself: the sandbox has `oom_score_adj=1000`. With several slots, jobs in one container share its memory.
 - **Memory per worker:** the most a single job needs, plus about 100 MiB for the worker. Remember that `/work` and `/tmp` are tmpfs, so data written there counts against memory too.
 - **Number of workers:** expected concurrent jobs. Each job is a fresh sandbox, and sandbox start-up costs about 2 ms, so throughput depends on the jobs themselves. Polars and DuckDB jobs over a 1M-row file take about 0.3 s each.
-- **Scaling on queue depth:** KEDA's Redis list trigger on `<prefix>:q:pending`, or anything that reads `queued` from `/healthz`.
+- **Scaling on queue depth:** KEDA's `metrics-api` trigger (`deploy/k8s/keda.yaml`), or anything that reads `queued` from `/healthz`. A fixed number of workers works too.
 - **API replicas:** 2+ for availability. The API does little work apart from streaming uploads.
 
 ## Storage
@@ -105,20 +105,30 @@ DATA_DIR/
   pins/<sha256>/<job-id>     unfinished jobs using an upload: it can't be deleted
   locks/<xx>.lock            flock()s serialising upload publish / pin / delete
   tmp/                       uploads in progress
+  queue/
+    pending/<nanos>-<job-id>     jobs waiting for a worker
+    claimed/<worker>/<…>         jobs a worker is running
+    workers/<worker>             heartbeats
+    queue.lock, chores.lock      admission and chore locks
   jobs/<job-id>/
     spec.json                validated job
+    status.json              status, attempts, timestamps (the queue's record of the job)
     job/main.py | query.sql | script.sh
     runs/<attempt>/          one directory per attempt; the committed one is the result
       report.json            minibox's report
       out/                   files the job left in /work
 ```
 
-**Locks need `flock` support:**
-- Publishing an upload, pinning it for a job and deleting it each take an advisory `flock` on `locks/<xx>.lock`, so the sweep can never delete a file that a job was just accepted with or that was just uploaded again.
-- This works across all processes on a host. If `DATA_DIR` is a network filesystem shared by several hosts, it must support `flock`. NFSv4 and most cloud file services (EFS, Filestore, Azure Files NFS) do; NFSv3 without `lockd` doesn't.
+**What the storage must provide.** The queue and the upload locks rely on:
+- **Atomic `rename`**, so exactly one worker claims each job;
+- **Working `flock`** across every process and host that mounts `DATA_DIR`: queue admission, each job's status changes, and upload publish / pin / delete take one.
+
+Local disks, Docker volumes, **NFSv4**, CephFS (OpenShift Data Foundation), EFS, Filestore and Azure Files NFS provide both. **NFSv3 works only with `lockd`** (NLM) running; without it, `flock` silently isn't shared between hosts. SMB/CIFS and object-storage FUSE mounts (s3fs and similar) are not supported.
+
+On NFS, keep the default mount options (`hard`; attribute caching on). minibox opens files before reading their times, which makes the client revalidate, and claims by rename, which the server decides. So cached directory listings can only delay a claim, never duplicate one. `deploy/e2e.sh` runs the full test over NFSv4 in CI.
 
 An hourly sweep, run by one worker at a time, deletes expired data:
-- **Job directories** older than `JOB_TTL_S` (default 7 days) **since the job finished**, and stale temporary uploads. The Redis job hashes expire at the same time. A job still queued after `JOB_TTL_S` expires without running.
+- **Job directories** (including their `status.json`) older than `JOB_TTL_S` (default 7 days) **since the job finished**, and stale temporary uploads. A job still queued after `JOB_TTL_S` expires without running, and its leftover queue entry is removed.
 - **Uploads not used for `UPLOAD_TTL_DAYS`** (default 7). "Used" means uploaded again, or read by a submitted or running job: each use resets the file's modification time, which is its clock. A file people keep querying is never deleted; one nobody has touched for N days is. Set `UPLOAD_TTL_DAYS=0` to keep uploads forever.
 - **Never an upload pinned by an unfinished job,** however long it has waited. Pins are released when the job's outcome is committed; pins of jobs whose directory no longer exists are ignored.
 
@@ -128,7 +138,8 @@ Deletion happens within about an hour of the deadline. After an upload is delete
 
 - [ ] `API_KEYS` set to long random values. Without it the API is open; it logs a warning at start-up.
 - [ ] The API is behind TLS (an ingress or load balancer). `boxd` itself serves plain HTTP.
-- [ ] Redis is reachable only by the API and workers (NetworkPolicy, firewall), or uses auth and TLS.
+- [ ] `DATA_DIR` is mounted only into the API and workers. Anyone who can write to it can queue jobs and change results.
+- [ ] Workers have no network access (the NetworkPolicy in `deploy/k8s/minibox.yaml`).
 - [ ] Workers run with the generated seccomp profile, not `seccomp=unconfined`.
 - [ ] `REQUIRED_LAYERS` left at its default (`namespaces,landlock,seccomp,sentry`).
 - [ ] Workers have no cloud credentials and no service-account token (`automountServiceAccountToken: false`), and nothing mounted except `DATA_DIR`, `/tmp` and the optional read-only share.
@@ -138,12 +149,13 @@ Deletion happens within about an hour of the deadline. After an upload is delete
 
 ## Monitoring
 
-- **Health:** `GET /healthz` returns `{"ok":true,"queued":N}`, or `503` if Redis is down. Use it for readiness probes and for alerting on a growing queue.
+- **Health:** `GET /healthz` returns `{"ok":true,"queued":N}`, or `503` if the queue in `DATA_DIR` can't be read (storage unavailable). Use it for readiness probes and for alerting on a growing queue.
 - **Logs:** `RUST_LOG=info` (or `debug`). Workers log start-up layer checks, each job's outcome, requeues by the reaper, and sweeps (`expired job data and unused uploads deleted`).
-- **Worker liveness:**
-  - `SMEMBERS mb:workers` lists every worker id seen;
-  - `EXISTS mb:worker:<id>` shows whether that worker is alive;
-  - `LRANGE mb:q:proc:<id> 0 -1` shows what it's running.
+- **Worker liveness**, from any pod that mounts `DATA_DIR`:
+  - `ls -l --time-style=+%T $DATA_DIR/queue/workers` lists workers and their last heartbeat (every 5 s; older than 20 s means dead);
+  - `ls $DATA_DIR/queue/claimed/<worker>` shows the jobs it's running;
+  - `ls $DATA_DIR/queue/pending | wc -l` is the queue depth;
+  - `cat $DATA_DIR/jobs/<id>/status.json` shows a job's status.
 - **Things to alert on:**
   - queue depth rising for minutes;
   - jobs with `attempts > 1` (workers crashing);
@@ -166,9 +178,16 @@ Deletion happens within about an hour of the deadline. After an upload is delete
 | Job `failed` with `EACCES` and entries in `denials` | The code tried to open something outside the sandbox, or to write outside `/work` and `/tmp`. | Usually expected. Have the code write to `/work`. |
 | Job `timeout` | The code was too slow for `timeout_s`. | Raise `timeout_s` (up to `MAX_TIMEOUT_S`), or ask for more efficient code. |
 | `429` from submit | The queue is full (`MAX_QUEUE`). | Add workers, or raise `MAX_QUEUE`. |
+| `/healthz` returns `503 queue: …` | `DATA_DIR` is unavailable or not writable on that pod. | Check the volume mount and its permissions (uid 1000 must be able to write). |
+| A job is claimed twice, or the queue bound is exceeded, on shared storage | The storage doesn't really share `flock` between hosts (NFSv3 without `lockd`, some FUSE file systems). | Use NFSv4 or another storage from the [list above](#storage). |
 
 ## Upgrading
 
 - **Workers drain gracefully:** on `SIGTERM` they stop claiming jobs, finish the ones they're running (within the grace period) and keep heartbeating until they're done. Jobs killed harder than that are re-queued by the reaper, so rolling restarts lose no work.
-- **Upgrading to v0.2.1** (per-attempt result directories and atomic queue scripts): upgrade the **API first**, then the workers. The new API still reads results that old workers wrote in the old layout, but the old API can't find results that new workers write. Jobs submitted before the upgrade run normally.
+- **Upgrading from v0.2 to v0.3** (Redis removed; the queue moves into `DATA_DIR`): old and new versions can't share a queue, so drain first.
+  1. Stop sending new jobs (or scale the old API to zero).
+  2. Wait until the old queue is empty and running jobs have finished.
+  3. Stop the old workers, deploy v0.3 (API and workers), then remove Redis and its settings (`REDIS_URL`, `REDIS_PREFIX`).
+
+  Uploads carry over. Status and results of jobs that finished before the upgrade aren't served by v0.3, because their status lived in Redis; their files stay in `DATA_DIR` until the sweep removes them.
 - **Allow-list changes:** if you change the seccomp allow-list, regenerate `deploy/worker-seccomp.json` (`minibox docker-seccomp`) and roll it out to nodes **before** the new image.

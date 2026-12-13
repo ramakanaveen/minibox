@@ -2,12 +2,12 @@
 //!
 //! Tasks of one worker process:
 //! - **slots** (WORKER_SLOTS): claim → start → run → complete. Each slot is
-//!   supervised: if it fails or panics it is restarted with backoff, so a Redis
-//!   hiccup can't silently leave a "live" worker with no slots.
+//!   supervised: if it fails or panics it is restarted with backoff, so a
+//!   storage hiccup can't silently leave a "live" worker with no slots.
 //! - **heartbeat**: its own task, so slow chores can't delay it. It keeps
 //!   beating until every slot has finished its job, also during shutdown;
 //!   otherwise the reaper would hand a still-running job to another worker.
-//! - **chores**: the reaper and the hourly sweep, each behind a Redis lock.
+//! - **chores**: the reaper and the hourly sweep; one worker at a time runs each.
 
 use crate::model::{InputSpec, JobSpec, JobState};
 use crate::queue::{now, Complete, Queue, Start};
@@ -21,7 +21,6 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
-const HEARTBEAT_TTL: Duration = Duration::from_secs(20);
 const REAP_EVERY: Duration = Duration::from_secs(10);
 const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 const CLAIM_WAIT: Duration = Duration::from_secs(2);
@@ -103,8 +102,7 @@ impl Worker {
     pub async fn new(settings: Arc<Settings>) -> Result<Worker> {
         let store = Store::new(settings.data_dir.clone());
         store.init().await?;
-        let queue =
-            Queue::connect(&settings.redis_url, &settings.prefix, settings.job_ttl_s).await?;
+        let queue = Queue::open(&settings.data_dir, settings.job_ttl_s)?;
         let host = std::fs::read_to_string("/etc/hostname")
             .map(|h| h.trim().to_string())
             .unwrap_or_else(|_| "worker".into());
@@ -126,7 +124,7 @@ impl Worker {
 
     /// Run until `shutdown` flips to true; jobs in progress are finished first.
     pub async fn run(self: Arc<Self>, shutdown: watch::Receiver<bool>) -> Result<()> {
-        self.queue.heartbeat(&self.id, HEARTBEAT_TTL).await?;
+        self.queue.heartbeat(&self.id).await?;
         // The heartbeat outlives the slots: it stops only after they have all finished.
         let (beat_stop_tx, beat_stop) = watch::channel(false);
         let beat = tokio::spawn(self.clone().heartbeat(beat_stop));
@@ -156,13 +154,14 @@ impl Worker {
         let _ = chores.await;
         let _ = beat_stop_tx.send(true);
         let _ = beat.await;
+        let _ = self.queue.forget(&self.id).await;
         tracing::info!(worker = %self.id, "worker stopped");
         Ok(())
     }
 
     async fn heartbeat(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         loop {
-            if let Err(e) = self.queue.heartbeat(&self.id, HEARTBEAT_TTL).await {
+            if let Err(e) = self.queue.heartbeat(&self.id).await {
                 tracing::warn!("heartbeat failed: {e:#}");
             }
             tokio::select! {
@@ -176,15 +175,13 @@ impl Worker {
     }
 
     async fn slot(&self, slot: usize, stop: &mut watch::Receiver<bool>) -> Result<()> {
-        let mut conn = self.queue.blocking_conn().await?;
         while !*stop.borrow() {
-            let id = match self.queue.claim(&mut conn, &self.id, CLAIM_WAIT).await {
+            let id = match self.queue.claim(&self.id, CLAIM_WAIT).await {
                 Ok(Some(id)) => id,
                 Ok(None) => continue,
                 Err(e) => {
                     tracing::warn!("claim failed: {e:#}");
                     tokio::time::sleep(Duration::from_secs(1)).await;
-                    conn = self.queue.blocking_conn().await.unwrap_or(conn);
                     continue;
                 }
             };
@@ -195,7 +192,7 @@ impl Worker {
     }
 
     /// Run one claimed job and commit its outcome. Only returns an error if
-    /// Redis stays unreachable; the job then stays in this worker's list and
+    /// the queue stays unusable; the job then stays claimed by this worker and
     /// is recovered by the reaper once this worker is gone.
     pub async fn process(&self, id: &str, stop: &watch::Receiver<bool>) -> Result<()> {
         let token = uuid::Uuid::new_v4().simple().to_string();
@@ -211,6 +208,10 @@ impl Worker {
             }
             Start::Gone => {
                 tracing::warn!(job = %id, "job expired while queued; skipping");
+                return Ok(());
+            }
+            Start::Lost => {
+                tracing::warn!(job = %id, "job was handed to another worker; skipping");
                 return Ok(());
             }
         }
@@ -320,7 +321,8 @@ impl Worker {
                             Duration::from_secs(self.settings.job_ttl_s),
                             self.settings.upload_ttl(),
                         )
-                        .await;
+                        .await
+                        + self.queue.drop_orphans().await.unwrap_or(0);
                     if n > 0 {
                         tracing::info!(removed = n, "expired job data and unused uploads deleted");
                     }
@@ -371,7 +373,7 @@ mod tests {
             let mut stop = task_stop.clone();
             async move {
                 match n {
-                    0 => anyhow::bail!("redis went away"),
+                    0 => anyhow::bail!("storage went away"),
                     1 => panic!("bug"),
                     2 => Ok(()),
                     // Healthy from now on: runs until asked to stop, like a slot.

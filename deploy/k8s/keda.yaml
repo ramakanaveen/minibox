@@ -1,4 +1,6 @@
-# Scale workers with the queue length (needs KEDA: https://keda.sh).
+# Scale workers with the queue length (needs KEDA: https://keda.sh; on
+# OpenShift, the Custom Metrics Autoscaler operator). KEDA reads the number
+# of queued jobs from the API's /healthz ({"ok": true, "queued": N}).
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
 metadata:
@@ -9,8 +11,8 @@ spec:
   minReplicaCount: 1
   maxReplicaCount: 50
   triggers:
-    - type: redis
+    - type: metrics-api
       metadata:
-        address: redis.minibox.svc:6379
-        listName: mb:q:pending # REDIS_PREFIX + ":q:pending"
-        listLength: "2"        # target queued jobs per worker
+        url: http://api.minibox.svc/healthz
+        valueLocation: queued
+        targetValue: "2" # target queued jobs per worker

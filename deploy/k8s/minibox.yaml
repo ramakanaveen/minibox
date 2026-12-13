@@ -1,8 +1,10 @@
-# minibox on Kubernetes: API (stateless) + workers (one sandbox per pod) + Redis.
+# minibox on Kubernetes: API (stateless) + workers (one sandbox per pod).
+# The job queue lives on the shared volume: there is no other component.
 #
 # Requirements:
-# - A ReadWriteMany volume for /data shared by API and workers (NFS, EFS,
-#   Filestore, CephFS...). Change storageClassName below.
+# - A ReadWriteMany volume for /data shared by API and workers (NFSv4, EFS,
+#   Filestore, CephFS...) with working flock() and atomic rename. It holds the
+#   uploads, results and the queue. Change storageClassName below.
 # - Nodes must allow unprivileged user namespaces
 #   (user.max_user_namespaces > 0; on Ubuntu 24.04 also
 #   kernel.apparmor_restrict_unprivileged_userns=0) and have Landlock enabled
@@ -31,7 +33,6 @@ metadata:
   name: minibox
   namespace: minibox
 data:
-  REDIS_URL: redis://redis:6379
   DATA_DIR: /data
   MAX_UPLOAD_MB: "2048"
   MAX_TIMEOUT_S: "300"
@@ -52,33 +53,6 @@ spec:
   resources:
     requests:
       storage: 200Gi
----
-# Redis: fine for a start; use a managed Redis (with persistence) in production.
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: redis
-  namespace: minibox
-spec:
-  replicas: 1
-  selector: { matchLabels: { app: redis } }
-  template:
-    metadata: { labels: { app: redis } }
-    spec:
-      containers:
-        - name: redis
-          image: redis:7.4-alpine
-          args: ["--save", "", "--appendonly", "yes"]
-          ports: [{ containerPort: 6379 }]
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: redis
-  namespace: minibox
-spec:
-  selector: { app: redis }
-  ports: [{ port: 6379 }]
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -175,16 +149,16 @@ spec:
         # - name: share
         #   nfs: { server: nas.example.com, path: /exports/data, readOnly: true }
 ---
-# Workers only talk to Redis; jobs have no network at all (empty network namespace).
+# Workers need no network at all: they talk to nobody, only to the shared
+# volume (mounted by the node, not the pod). Jobs have no network either
+# (empty network namespace). Deny everything in and out.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: worker-egress
+  name: worker-no-network
   namespace: minibox
 spec:
   podSelector: { matchLabels: { app: minibox-worker } }
   policyTypes: [Ingress, Egress]
-  egress:
-    - to: [{ podSelector: { matchLabels: { app: redis } } }]
-      ports: [{ port: 6379 }]
-    - ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }] # DNS for "redis"
+  ingress: []
+  egress: []

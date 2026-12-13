@@ -2,11 +2,14 @@
 //! shell jobs over Parquet files, each inside a fresh minibox sandbox.
 //!
 //! ```text
-//! client -> api (stateless, N replicas) -> Redis queue -> workers (M replicas) -> minibox
-//!                \-> shared DATA_DIR (uploads, job dirs) <-/
+//! client -> api (stateless, N replicas) --> shared DATA_DIR <-- workers (M replicas) -> minibox
+//!                                       (uploads, jobs, queue)
 //! ```
+//!
+//! There is no other component: the queue lives in DATA_DIR too.
 
 pub mod api;
+pub mod fslock;
 pub mod model;
 pub mod queue;
 pub mod sandbox;

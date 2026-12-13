@@ -1,0 +1,12 @@
+# Profile configuration for the quant demo (installed as /etc/minibox/profiles.toml
+# in the dev image). See docs/profiles.md.
+[profiles.quant-demo]
+version = "1"
+adapter = "python-main"
+environment = "/opt/minibox-profiles/quant-demo/1"
+imports = ["QuantLib"]
+timeout_s = 30
+max_timeout_s = 60
+
+[profiles.quant-demo.datasets]
+"market.json" = "/srv/minibox-snapshots/demo-001/market.json"

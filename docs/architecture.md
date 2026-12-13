@@ -249,4 +249,8 @@ The Sentry is an independent check on the filesystem: even if a bug let the job 
 | `crates/service/src/fslock.rs` | Locks that work across threads, processes and hosts (`flock` plus an in-process mutex). |
 | `crates/service/src/worker.rs` | Worker slots and chores. |
 | `crates/service/src/sandbox.rs` | Building `minibox` arguments, parsing reports, layer check. |
+| `crates/service/src/profiles.rs` | Runtime profiles: `PROFILES_FILE`, validation, pinning (uv.lock and dataset SHA-256), timeouts. |
+| `crates/service/src/exec.rs` | The shared profile execution path: run directory, adapter files, `minibox` arguments, result. |
+| `crates/service/src/cli_run.rs` | `boxd run`, the one-shot local command. |
+| `runtime/launchers/python_main.py` | The python-main adapter's launcher: calls `main(params)`, writes `result.json`. |
 | `runtime/sql_runner.py` | The DuckDB runner for `kind: sql`. |

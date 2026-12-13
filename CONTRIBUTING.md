@@ -40,7 +40,7 @@ dev/shell.sh -c 'cargo clippy --release --all-targets -- -D warnings'    # lint
 | `crates/service` | `boxd`: API, queue and workers. |
 | `runtime/` | The Python environment inside sandboxes (`uv`: `pyproject.toml`, `uv.lock`) and `sql_runner.py`. |
 | `deploy/` | Dockerfile, compose, Kubernetes, the worker seccomp profile, e2e test. |
-| `examples/` | API client. |
+| `examples/` | API client; `quant/`, the runtime-profile demo (fixture library, uv project, snapshot, script). |
 | `dev/` | Dev-container scripts. |
 | `docs/` | Architecture, API, operations, LLM integration, threat model. |
 | `legacy/v1/` | The first prototype, kept for reference only (not built). |
@@ -53,7 +53,8 @@ dev/shell.sh -c 'cargo clippy --release --all-targets -- -D warnings'    # lint
 | Escape | `crates/sandbox/tests/escape.rs` | Hostile code against the real sandbox. |
 | Functional | `crates/sandbox/tests/functional.rs` | Real Python, SQL and shell jobs over real Parquet files. |
 | Service | `crates/service/tests/service.rs`, unit tests in `queue.rs` and `fslock.rs` | API router + the file queue + real workers + real sandboxes: claim and admission races across processes, crash recovery, retention, graceful shutdown. |
-| Runtime | `runtime/tests/` | The SQL runner: input order, view names, exact values, streaming (pytest via `uv`; `dev/test.sh` runs it first). |
+| Local runs | `crates/service/tests/run.rs` | `boxd run` with the installed quant-demo profile: exact result, exact numbers both ways, snapshot pinning, only the profile's environment visible, parameters as data, failures, timeouts, rejections (raw size limits), interrupt cleanup. Also `deploy/build-profile.sh`: offline builds from an empty cache, native libraries, import check matching runs, immutability, interrupted and concurrent builds. Profile config/pinning unit tests are in `profiles.rs`. |
+| Runtime | `runtime/tests/` | The SQL runner (input order, view names, exact values, streaming), the python-main launcher (exact `int`/`Decimal` in and out) and the quant example's wheel (pytest via `uv`; `dev/test.sh` runs it first). |
 | End to end | `deploy/e2e.sh` | The compose deployment: 50 jobs on 3 workers, a killed worker, the example client. |
 
 ### Writing an escape test

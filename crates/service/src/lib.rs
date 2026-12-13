@@ -9,8 +9,11 @@
 //! There is no other component: the queue lives in DATA_DIR too.
 
 pub mod api;
+pub mod cli_run;
+pub mod exec;
 pub mod fslock;
 pub mod model;
+pub mod profiles;
 pub mod queue;
 pub mod sandbox;
 pub mod settings;

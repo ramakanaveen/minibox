@@ -34,6 +34,8 @@ pub struct Settings {
     pub nproc: u64,
     /// Layers `minibox check` must report before a worker takes jobs.
     pub required_layers: Vec<String>,
+    /// Runtime profiles (TOML). A missing file means no profiles.
+    pub profiles_file: PathBuf,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -91,6 +93,9 @@ impl Settings {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect(),
+            profiles_file: var("PROFILES_FILE")
+                .unwrap_or_else(|| crate::profiles::DEFAULT_FILE.into())
+                .into(),
         };
         s.validate()?;
         Ok(s)
@@ -143,6 +148,7 @@ impl Settings {
                 "seccomp".into(),
                 "sentry".into(),
             ],
+            profiles_file: crate::profiles::DEFAULT_FILE.into(),
         }
     }
 }

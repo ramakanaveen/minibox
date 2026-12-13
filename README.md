@@ -20,6 +20,7 @@ client ──HTTP──▶ api (stateless, N replicas)          workers (M repli
 
 | | |
 |---|---|
+| [docs/profiles.md](docs/profiles.md) | Runtime profiles (approved libraries + datasets) and `boxd run`, the one-shot local command. |
 | [docs/api.md](docs/api.md) | API reference: every route, field, status and limit; what the job sees. |
 | [docs/llm-integration.md](docs/llm-integration.md) | Using minibox as an LLM's code-interpreter tool: tool schema, prompt, retry loop, number check. |
 | [docs/architecture.md](docs/architecture.md) | How it works inside: service, queue, the sandbox step by step, the Sentry. |
@@ -71,6 +72,7 @@ Main options:
 | Option | Meaning |
 |---|---|
 | `--input [NAME=]PATH` | Bind a file or directory read-only at `/input/NAME`. |
+| `--ro PATH` / `--no-ro PATH` | Also expose a host path read-only / leave out a default runtime path such as `/opt/runtime`. |
 | `--share-root DIR` with `--share [NAME=]REL` | Bind `REL`, resolved strictly beneath `DIR` (no `..`, symlinks or magic links out). |
 | `--job [NAME=]PATH` | Bind a code file at `/job/NAME`. |
 | `--out DIR` | Copy `/work` out after the job. |
@@ -79,6 +81,21 @@ Main options:
 | `--learn` | Profiling mode: log syscalls missing from the allow-list and allow them. |
 | `--disable landlock\|seccomp\|sentry` | Testing only. |
 | `-v` | Log every emulated open and denial. |
+
+## Local runs with profiles
+
+`boxd run` runs one script in a fresh sandbox, on this machine, with an administrator-approved **profile**: a read-only environment of libraries (built with `uv` by `deploy/build-profile.sh`) plus read-only datasets. No API, worker, queue or `DATA_DIR` is involved.
+
+```bash
+boxd run --profile quant-demo --script examples/quant/convert.py \
+         --params '{"notional":1000000}' --output ./results
+# {"status":"succeeded","result":{"USDNotional":"1085000.0000"},
+#  "profile":{"profile":"quant-demo","version":"1","lock_sha256":"…","datasets":{"market.json":"…"}},"logs":{…},…}
+```
+
+The script defines `main(params)`; its return value is the result. Numbers are exact both ways: fractional parameters arrive as `Decimal`, and `int`/`Decimal` results are reported digit for digit. Exit status 0 / 1 failed / 124 timeout / 2 rejected / 130 interrupted.
+
+Build profile versions with `deploy/build-profile.sh`. It can work fully offline (`OFFLINE=1`), checks imports in the sandbox with `boxd check-env`, and publishes a version only once its build manifest is written. See [docs/profiles.md](docs/profiles.md).
 
 ## The service
 
@@ -150,6 +167,7 @@ curl -s -H "Authorization: Bearer $KEY" "localhost:8080/v1/jobs/$JOB?wait=30"
 | `SHARE_ROOT` | (none) | Read-only NAS mount for `share_path` inputs. |
 | `REQUIRED_LAYERS` | `namespaces,landlock,seccomp,sentry` | The worker won't start without these. |
 | `MINIBOX_BIN` | `/usr/local/bin/minibox` | |
+| `PROFILES_FILE` | `/etc/minibox/profiles.toml` | Runtime profiles ([docs/profiles.md](docs/profiles.md)). A missing file means no profiles. |
 
 ### Scaling
 
@@ -195,8 +213,9 @@ CI (`.github/workflows/test.yml`) checks formatting (`cargo fmt`) and lints (`ca
 Tests:
 - `crates/sandbox/tests/escape.rs`: hostile code. Each attack goal runs under every layer configuration.
 - `crates/sandbox/tests/functional.rs`: real jobs over real Parquet files.
+- `crates/service/tests/run.rs`: `boxd run` with the quant-demo profile: exact results, snapshot changes, profile isolation, rejections, cleanup.
 - `crates/service/tests/service.rs`: API + queue + workers + sandboxes, including queue races, crash recovery and retention. The queue's own race tests are in `crates/service/src/queue.rs`.
-- `runtime/tests/`: the SQL runner (pytest, run with `uv`).
+- `runtime/tests/`: the SQL runner and the python-main launcher (pytest, run with `uv`).
 
 To grow the allow-list, run the workload with `minibox run --learn` and add the missing calls to `crates/sandbox/src/seccomp/table.rs`. Then regenerate `deploy/worker-seccomp.json`.
 

@@ -13,6 +13,7 @@ How to deploy, size, monitor and troubleshoot minibox.
 - [Monitoring](#monitoring)
 - [Troubleshooting](#troubleshooting)
 - [Upgrading](#upgrading)
+- Runtime profiles (installing and building them): [profiles.md](profiles.md)
 
 ---
 

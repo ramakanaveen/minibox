@@ -1,0 +1,21 @@
+version = 1
+requires-python = ">=3.11"
+
+[[package]]
+name = "quant-demo-profile"
+version = "1"
+source = { virtual = "." }
+dependencies = [
+    { name = "quantlib-fixture" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "quantlib-fixture", path = "wheels/quantlib_fixture-0.1.0-py3-none-any.whl" }]
+
+[[package]]
+name = "quantlib-fixture"
+version = "0.1.0"
+source = { path = "wheels/quantlib_fixture-0.1.0-py3-none-any.whl" }
+wheels = [
+    { filename = "quantlib_fixture-0.1.0-py3-none-any.whl", hash = "sha256:c8574501ebd73d928afa39f5d02ebd193f3195b49730e0cebd79d18ebc62f67c" },
+]

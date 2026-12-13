@@ -18,6 +18,7 @@ Files:
   --share [NAME=]REL        bind REL, resolved strictly beneath --share-root, at /input/NAME
   --job [NAME=]PATH         bind a code file read-only at /job/NAME
   --ro PATH                 also expose a host runtime path read-only
+  --no-ro PATH              don't expose this default runtime path (e.g. /opt/runtime)
   --out DIR                 copy /work here after the job exits
 Limits:
   --timeout SECS            wall-clock limit (default 60)
@@ -108,6 +109,20 @@ fn parse(args: &[String]) -> (Config, bool) {
                 });
             }
             "--ro" => cfg.runtime.push(PathBuf::from(val())),
+            "--no-ro" => {
+                let p = PathBuf::from(val());
+                if !minibox::config::DEFAULT_RUNTIME
+                    .iter()
+                    .any(|d| std::path::Path::new(d) == p)
+                {
+                    die(format!(
+                        "--no-ro: {} is not a default runtime path ({})",
+                        p.display(),
+                        minibox::config::DEFAULT_RUNTIME.join(", ")
+                    ));
+                }
+                cfg.runtime.retain(|r| *r != p);
+            }
             "--out" => cfg.out_dir = Some(PathBuf::from(val())),
             "--env" => {
                 let kv = val();

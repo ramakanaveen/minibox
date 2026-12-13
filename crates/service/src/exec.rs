@@ -1,0 +1,342 @@
+//! One execution path for profile runs: prepare a private run directory,
+//! start the sandbox with only the profile's environment and datasets, and
+//! read back the report and result. `boxd run` uses it directly; the worker
+//! will use the same code for queued jobs.
+//!
+//! What a `python-main` job sees:
+//!
+//! ```text
+//! /job/script.py      the submitted script (read-only)
+//! /job/params.json    the caller's parameters (read-only)
+//! /job/launcher.py    the fixed launcher: calls main(params) once
+//! /input/<name>       the profile's datasets, then the caller's inputs (read-only)
+//! <environment>       the profile's environment (read-only); /opt/runtime is not mounted
+//! /work               collected after the run; /work/result.json holds main()'s return value
+//! /tmp                discarded
+//! ```
+//!
+//! Parameters are a file, never part of generated source, process arguments
+//! or logs.
+
+use crate::profiles::{Adapter, Profile};
+use crate::sandbox::{self, Report};
+use crate::settings::Settings;
+use anyhow::{Context, Result};
+use serde_json::value::RawValue;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+pub const MAX_PARAMS_BYTES: usize = 64 << 10;
+pub const MAX_PARAMS_DEPTH: usize = 32;
+/// Largest result.json read back (the launcher refuses bigger return values).
+pub const MAX_RESULT_BYTES: u64 = 1 << 20;
+
+const PYTHON_MAIN_LAUNCHER: &str = include_str!("../../../runtime/launchers/python_main.py");
+
+/// Exit code of the python-main launcher for adapter errors (no main(), bad return value).
+pub const ADAPTER_ERROR_EXIT: i32 = 3;
+
+/// Parameters must be a JSON object of bounded size and nesting.
+///
+/// The caller's text is what the script receives (see [`Run::params`]):
+/// it is parsed here only to check its shape, never re-encoded, so numbers
+/// keep every digit. Numbers too large for any float (such as `1e400`) are
+/// refused rather than passed on with an unclear meaning.
+pub fn validate_params(raw: &str) -> std::result::Result<(), String> {
+    let size = raw.len();
+    if size > MAX_PARAMS_BYTES {
+        return Err(format!(
+            "parameters are {size} bytes; the limit is {MAX_PARAMS_BYTES} (put large data in an input file)"
+        ));
+    }
+    let v: Value = serde_json::from_str(raw).map_err(|e| {
+        if e.to_string().contains("number out of range") {
+            format!("parameters contain a number too large to represent ({e}); pass it as a string")
+        } else {
+            format!("parameters are not valid JSON: {e}")
+        }
+    })?;
+    if !v.is_object() {
+        return Err("parameters must be a JSON object".into());
+    }
+    fn depth(v: &Value) -> usize {
+        match v {
+            Value::Array(a) => 1 + a.iter().map(depth).max().unwrap_or(0),
+            Value::Object(o) => 1 + o.values().map(depth).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+    if depth(&v) > MAX_PARAMS_DEPTH {
+        return Err(format!(
+            "parameters are nested more than {MAX_PARAMS_DEPTH} levels deep"
+        ));
+    }
+    Ok(())
+}
+
+/// Caller inputs: plain, unique names that don't collide with the profile's datasets.
+pub fn validate_inputs(
+    p: &Profile,
+    inputs: &[(String, PathBuf)],
+) -> std::result::Result<(), String> {
+    let mut seen: Vec<&str> = p.datasets.iter().map(|(n, _)| n.as_str()).collect();
+    for (name, path) in inputs {
+        if !minibox::valid_name(name) {
+            return Err(format!("input name {name:?} is not a plain file name"));
+        }
+        if p.datasets.iter().any(|(n, _)| n == name) {
+            return Err(format!(
+                "input name {name:?} is already used by a dataset of profile {:?}",
+                p.name
+            ));
+        }
+        if seen.contains(&name.as_str()) {
+            return Err(format!("input name {name:?} is given twice"));
+        }
+        if !path.is_absolute() {
+            return Err(format!(
+                "input {name:?}: {} is not an absolute path",
+                path.display()
+            ));
+        }
+        seen.push(name);
+    }
+    Ok(())
+}
+
+/// One profile run.
+pub struct Run<'a> {
+    pub settings: &'a Settings,
+    pub profile: &'a Profile,
+    pub script: &'a str,
+    /// The parameters exactly as the caller wrote them (validated with
+    /// [`validate_params`]); written to /job/params.json byte for byte.
+    pub params: &'a str,
+    /// Caller inputs: name in /input -> absolute host path.
+    pub inputs: &'a [(String, PathBuf)],
+    pub timeout_s: u64,
+}
+
+impl Run<'_> {
+    /// Write the job files into `dir` (which must be private to this run).
+    pub fn prepare(&self, dir: &Path) -> Result<()> {
+        let job = dir.join("job");
+        std::fs::create_dir_all(&job).context("creating the run directory")?;
+        std::fs::create_dir_all(dir.join("out"))?;
+        match self.profile.adapter {
+            Adapter::PythonMain => {
+                std::fs::write(job.join("script.py"), self.script)?;
+                std::fs::write(job.join("launcher.py"), PYTHON_MAIN_LAUNCHER)?;
+            }
+        }
+        std::fs::write(job.join("params.json"), self.params)?;
+        Ok(())
+    }
+
+    /// Arguments for `minibox run`.
+    pub fn args(&self, dir: &Path) -> Vec<String> {
+        let s = self.settings;
+        let env = &self.profile.environment;
+        let mut a: Vec<String> = vec!["run".into(), "--json".into()];
+        let mut push = |k: &str, v: String| {
+            a.push(k.into());
+            a.push(v);
+        };
+        push("--timeout", self.timeout_s.to_string());
+        push("--work-mb", s.work_mb.to_string());
+        push("--tmp-mb", s.tmp_mb.to_string());
+        push("--nproc", s.nproc.to_string());
+        if let Some(m) = s.mem_mb {
+            push("--mem-mb", m.to_string());
+        }
+        push("--out", dir.join("out").display().to_string());
+        // Only this profile's environment: not the default runtime, not other profiles.
+        push("--no-ro", "/opt/runtime".into());
+        push("--ro", env.display().to_string());
+        let job = dir.join("job");
+        for f in ["script.py", "params.json", "launcher.py"] {
+            push("--job", format!("{f}={}", job.join(f).display()));
+        }
+        for (name, path) in self.profile.datasets.iter().chain(self.inputs) {
+            push("--input", format!("{name}={}", path.display()));
+        }
+        let bin = env.join(".venv").join("bin");
+        push("--env", format!("PATH={}:/usr/bin:/bin", bin.display()));
+        if env.join("lib").is_dir() {
+            push(
+                "--env",
+                format!("LD_LIBRARY_PATH={}", env.join("lib").display()),
+            );
+        }
+        a.push("--".into());
+        match self.profile.adapter {
+            Adapter::PythonMain => a.extend([
+                bin.join("python").display().to_string(),
+                "-I".into(),
+                "-B".into(),
+                "/job/launcher.py".into(),
+            ]),
+        }
+        a
+    }
+
+    /// Prepare `dir`, run the sandbox, and return its report. Outputs are left in `dir/out`.
+    pub async fn execute(&self, dir: &Path) -> Result<Report> {
+        self.prepare(dir)?;
+        sandbox::run(self.settings, &self.args(dir), self.timeout_s).await
+    }
+}
+
+/// main()'s return value, if the run wrote a valid result.json: the JSON
+/// text exactly as written (not re-encoded, so no number is rounded).
+pub fn read_result(out: &Path) -> Option<Box<RawValue>> {
+    let p = out.join("result.json");
+    let meta = std::fs::symlink_metadata(&p).ok()?;
+    if !meta.is_file() || meta.len() > MAX_RESULT_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(std::fs::read(p).ok()?).ok()?;
+    serde_json::from_str::<Box<RawValue>>(text.trim()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn profile() -> Profile {
+        Profile {
+            name: "quant-demo".into(),
+            version: "1".into(),
+            adapter: Adapter::PythonMain,
+            environment: "/opt/minibox-profiles/quant-demo/1".into(),
+            imports: vec![],
+            timeout_s: None,
+            max_timeout_s: None,
+            restricted: false,
+            allowed_keys: vec![],
+            datasets: vec![("market.json".into(), "/srv/snap/market.json".into())],
+        }
+    }
+
+    #[test]
+    fn params_are_bounded_json_objects() {
+        assert!(validate_params(r#"{"notional": 1000000}"#).is_ok());
+        assert!(validate_params("[1, 2]").unwrap_err().contains("object"));
+        assert!(validate_params(r#""x""#).is_err());
+        assert!(validate_params("{bad")
+            .unwrap_err()
+            .contains("not valid JSON"));
+        let big = json!({ "x": "y".repeat(MAX_PARAMS_BYTES) }).to_string();
+        assert!(validate_params(&big).unwrap_err().contains("limit"));
+        let mut deep = json!(1);
+        for _ in 0..MAX_PARAMS_DEPTH {
+            deep = json!([deep]);
+        }
+        let deep = json!({ "d": deep }).to_string();
+        assert!(validate_params(&deep).unwrap_err().contains("nested"));
+    }
+
+    #[test]
+    fn numbers_are_never_rounded() {
+        // Beyond u64 and beyond f64 precision: accepted, and passed on as written.
+        let exact =
+            r#"{"n": 18446744073709551617, "d": 0.10000000000000000000000001, "e": -1.5e-30}"#;
+        assert_eq!(validate_params(exact), Ok(()));
+        // Beyond any float: refused, never silently turned into something else.
+        let err = validate_params(r#"{"n": 1e400}"#).unwrap_err();
+        assert!(err.contains("too large") && err.contains("string"), "{err}");
+
+        let d = std::env::temp_dir().join(format!("boxd-exec-{}", uuid::Uuid::new_v4()));
+        let s = Settings::for_tests("/data".into(), "/m".into());
+        let p = profile();
+        let run = Run {
+            settings: &s,
+            profile: &p,
+            script: "",
+            params: exact,
+            inputs: &[],
+            timeout_s: 1,
+        };
+        run.prepare(&d).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(d.join("job/params.json")).unwrap(),
+            exact,
+            "byte for byte"
+        );
+        std::fs::remove_dir_all(d).ok();
+    }
+
+    #[test]
+    fn input_names_are_unique_and_never_shadow_datasets() {
+        let p = profile();
+        let ok = vec![("trades.csv".to_string(), PathBuf::from("/tmp/t.csv"))];
+        assert!(validate_inputs(&p, &ok).is_ok());
+        for (inputs, want) in [
+            (
+                vec![("market.json", "/tmp/m.json")],
+                "already used by a dataset",
+            ),
+            (vec![("a.csv", "/x"), ("a.csv", "/y")], "given twice"),
+            (vec![("../a", "/x")], "plain file name"),
+            (vec![("a", "rel/path")], "absolute"),
+        ] {
+            let inputs: Vec<(String, PathBuf)> = inputs
+                .into_iter()
+                .map(|(n, p)| (n.into(), p.into()))
+                .collect();
+            let err = validate_inputs(&p, &inputs).unwrap_err();
+            assert!(err.contains(want), "{want}: {err}");
+        }
+    }
+
+    #[test]
+    fn the_sandbox_sees_only_the_profile() {
+        let s = Settings::for_tests("/data".into(), "/m".into());
+        let p = profile();
+        let params = r#"{"notional": 1}"#;
+        let inputs = vec![("trades.csv".to_string(), PathBuf::from("/home/me/t.csv"))];
+        let run = Run {
+            settings: &s,
+            profile: &p,
+            script: "",
+            params,
+            inputs: &inputs,
+            timeout_s: 20,
+        };
+        let a = run.args(Path::new("/tmp/run1")).join(" ");
+        for want in [
+            "--timeout 20",
+            "--out /tmp/run1/out",
+            "--no-ro /opt/runtime --ro /opt/minibox-profiles/quant-demo/1",
+            "--job script.py=/tmp/run1/job/script.py",
+            "--job params.json=/tmp/run1/job/params.json",
+            "--input market.json=/srv/snap/market.json --input trades.csv=/home/me/t.csv",
+            "--env PATH=/opt/minibox-profiles/quant-demo/1/.venv/bin:/usr/bin:/bin",
+            "-- /opt/minibox-profiles/quant-demo/1/.venv/bin/python -I -B /job/launcher.py",
+        ] {
+            assert!(a.contains(want), "missing {want:?} in {a}");
+        }
+        assert!(
+            !a.contains("notional"),
+            "parameters never appear in arguments"
+        );
+    }
+
+    #[test]
+    fn results_are_read_only_when_valid() {
+        let d = std::env::temp_dir().join(format!("boxd-exec-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(read_result(&d).is_none());
+        let exact = r#"{"USDNotional":"1085000.0000","n":18446744073709551617,"d":1.08500000000000000000001}"#;
+        std::fs::write(d.join("result.json"), exact).unwrap();
+        assert_eq!(
+            read_result(&d).unwrap().get(),
+            exact,
+            "kept exactly as written"
+        );
+        std::fs::write(d.join("result.json"), "not json").unwrap();
+        assert!(read_result(&d).is_none());
+        std::fs::remove_dir_all(d).ok();
+    }
+}

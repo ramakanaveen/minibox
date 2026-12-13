@@ -15,6 +15,19 @@ This is a build plan. The commands and v2 requests below are proposed interfaces
 
 ## 1. Build a working local example first
 
+> **Status:** implemented on `feature/runtime-profiles`; see [profiles.md](profiles.md). The work comprises:
+> - `boxd run` and `boxd check-env`;
+> - the quant-demo profile;
+> - `deploy/build-profile.sh`;
+> - `tests/run.rs`.
+>
+> Review fixes are included:
+> - exact numbers in parameters and results;
+> - raw size limits applied before reading;
+> - offline builds;
+> - build manifests and publication only after a build completes;
+> - an import check that matches execution.
+
 Ship an example profile called `quant-demo`, a small **fixture** Python module named `QuantLib`, a synthetic snapshot and a script. The module stands in for the user's internal library. The example API makes no assumptions about the public QuantLib package. No proprietary package, market feed or credentials are needed for tests.
 
 `examples/quant/convert.py`
@@ -77,10 +90,18 @@ restricted = false      # true: only the API keys named in allowed_keys may use 
 
 These six choices are decided. Implement them as written, so the design stays simple and needs no infrastructure beyond the host and `DATA_DIR`.
 
-**1. Revisions are versioned directories, fingerprinted by their lockfile.**
+**1. Revisions are versioned directories, fingerprinted by their lockfile and build manifest.**
 - A profile revision is its `version` string. Its environment directory (`/opt/minibox-profiles/<name>/<version>`) is immutable once published. Any change, even one package, is a new version in a new directory.
-- At admission, record `profile`, `version` and `lock_sha256`, the SHA-256 of `<environment>/uv.lock`, in the job spec.
-- Before every attempt, the worker (and `boxd run`) recomputes `lock_sha256`. If the profile, the version or the lockfile is missing or different, the job ends with `error: profile revision unavailable`. Never substitute another revision, and don't hash the whole environment tree.
+- The build writes `<environment>/minibox-profile.json` as its last step. This build manifest records:
+  - the profile's name and version;
+  - `lock_sha256`;
+  - the Python version and the installed packages;
+  - a digest of the installed files, taken from each package's `RECORD`;
+  - the hashes of the wheels and native libraries.
+
+  Its presence marks the version complete. An environment without one, or built for another name or version, is unavailable. *(Added after review: the same `uv.lock` can be rebuilt from different local library contents.)*
+- At admission, record `profile`, `version`, `lock_sha256` (the SHA-256 of `<environment>/uv.lock`) and `manifest_sha256` in the job spec.
+- Before every attempt, the worker (and `boxd run`) recomputes both. If the profile, the version, the lockfile or the manifest is missing or different, the job ends with `error: profile revision unavailable`. Never substitute another revision, and don't hash the whole environment tree on each run.
 
 **2. Dataset snapshot ids are content hashes.**
 - A dataset is a single read-only file. Its snapshot id is the SHA-256 of its contents, recorded per dataset name at admission.
@@ -105,7 +126,12 @@ These six choices are decided. Implement them as written, so the design stays si
   - `UV_PYTHON_INSTALL_DIR=<environment>/python`, so a Python version the host lacks is installed inside the mounted directory;
   - the lockfile is copied to `<environment>/uv.lock`.
 - Native libraries must ship inside the wheels (manylinux) or under `<environment>/lib`. The adapter adds that directory to `LD_LIBRARY_PATH`.
-- The build ends by importing the profile's `imports = [...]` list through the real sandbox with only that profile mounted. A failed import fails the build.
+- The build ends by importing the profile's `imports = [...]` list through the real sandbox with only that profile mounted, set up exactly as for a run (`boxd check-env`, which shares the run's argument builder, including `LD_LIBRARY_PATH`). A failed import fails the build.
+- Builds can run fully offline (`OFFLINE=1`):
+  - local libraries are referenced as wheels, so no build backend is needed;
+  - source builds and Python downloads are refused;
+  - the Python must already be present.
+- One builder per version, under a lock file. The build creates and marks its own directory (`.minibox-build-in-progress`), and only a marked directory is ever replaced. A version is ready once its manifest is in place and its marker removed, which happens after the tree is read-only.
 - Use `uv` only: no pip, no plain venv.
 
 **6. Profiles come from one TOML file, read at start-up.**
@@ -115,6 +141,7 @@ These six choices are decided. Implement them as written, so the design stays si
   - an adapter is unknown;
   - a path is relative;
   - an environment or dataset lies under a path every sandbox already sees (`/usr`, `/bin`, `/sbin`, `/lib*`, `/opt/runtime`) or under `DATA_DIR`;
+  - an environment lies under a path the sandbox mounts over (`/tmp`, `/work`, `/input`, `/job`, `/dev`, `/etc`, `/proc`);
   - two datasets in one profile share a name.
 - On Kubernetes or OpenShift, mount the file from a ConfigMap at `/etc/minibox`. Mount environments and snapshots from read-only volumes at `/opt/minibox-profiles` and `/srv/minibox-snapshots`, in the API and the workers. The API needs them for the admission fingerprints.
 

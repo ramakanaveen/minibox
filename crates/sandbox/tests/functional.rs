@@ -196,3 +196,20 @@ fn check_reports_all_layers() {
     assert!(o.status.success(), "{s}");
     assert!(s.contains("ok: all layers active"), "{s}");
 }
+
+#[test]
+fn default_runtime_paths_can_be_left_out() {
+    let probe = "test -e /opt/runtime && echo present || echo absent; test -d /usr/bin && echo usr";
+    let o = minibox(&["--", "/bin/sh", "-c", probe]);
+    assert_eq!(o.stdout, "present\nusr\n", "{}", o.stderr);
+    // A profile job: only its own environment, plus the system directories.
+    let o = minibox(&["--no-ro", "/opt/runtime", "--", "/bin/sh", "-c", probe]);
+    assert_eq!(o.stdout, "absent\nusr\n", "{}", o.stderr);
+    let o = minibox(&["--no-ro", "/etc/passwd", "--", "true"]);
+    assert_eq!(o.code, 2, "only default runtime paths can be left out");
+    assert!(
+        o.stderr.contains("not a default runtime path"),
+        "{}",
+        o.stderr
+    );
+}

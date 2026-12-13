@@ -1,20 +1,43 @@
-//! boxd api | worker | all
+//! boxd api | worker | all | run
 
 use anyhow::Result;
 use boxd::settings::Settings;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-const USAGE: &str = "usage: boxd <api|worker|all>\n\n  api     serve the HTTP API\n  worker  run sandboxed jobs from the queue\n  all     both in one process (development)\n\nConfiguration is read from environment variables; see README.md.";
+const USAGE: &str = "usage: boxd <api|worker|all|run>\n\n  api     serve the HTTP API\n  worker  run sandboxed jobs from the queue\n  all     both in one process (a standalone deployment)\n  run     run one script locally with a profile (no server; `boxd run --help`)\n  check-env  check a built profile environment imports in the sandbox\n\nConfiguration is read from environment variables; see README.md.";
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let mode = std::env::args().nth(1).unwrap_or_default();
+    if mode == "run" || mode == "check-env" {
+        // stdout carries the JSON report only; logs (warnings) go to stderr.
+        tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env()
+                    .unwrap_or_else(|_| "warn".into()),
+            )
+            .with_writer(std::io::stderr)
+            .init();
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        if args.iter().any(|a| a == "-h" || a == "--help") {
+            if mode == "run" {
+                println!("{}", boxd::cli_run::USAGE);
+            } else {
+                println!("{}", boxd::cli_run::CHECK_ENV_USAGE);
+            }
+            return Ok(());
+        }
+        if mode == "check-env" {
+            std::process::exit(boxd::cli_run::check_env(&args).await);
+        }
+        std::process::exit(boxd::cli_run::main(&args).await);
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let mode = std::env::args().nth(1).unwrap_or_default();
     if !matches!(mode.as_str(), "api" | "worker" | "all") {
         eprintln!("{USAGE}");
         std::process::exit(2);

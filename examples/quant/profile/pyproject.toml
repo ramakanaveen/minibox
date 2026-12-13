@@ -1,0 +1,18 @@
+# The environment of profile quant-demo, version 1. Built into
+# /opt/minibox-profiles/quant-demo/1 by deploy/build-profile.sh.
+# Approved libraries go in `dependencies`. Local and supplied libraries are
+# referenced as wheels in wheels/ (not source directories), so a build needs
+# no build backend and can run fully offline (OFFLINE=1, see docs/profiles.md).
+# wheels/quantlib_fixture-*.whl is built from ../fixture with:
+#   cd ../fixture && uv build --wheel -o ../profile/wheels && rm ../profile/wheels/.gitignore
+[project]
+name = "quant-demo-profile"
+version = "1"
+requires-python = ">=3.11"
+dependencies = ["quantlib-fixture"]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+quantlib-fixture = { path = "wheels/quantlib_fixture-0.1.0-py3-none-any.whl" }

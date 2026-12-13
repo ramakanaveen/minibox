@@ -1,0 +1,7 @@
+/target
+**/target
+*.parquet
+.venv/
+__pycache__/
+.DS_Store
+.env

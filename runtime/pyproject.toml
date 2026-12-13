@@ -1,0 +1,13 @@
+# Python environment available *inside* the sandbox (installed at /opt/runtime/.venv).
+[project]
+name = "minibox-runtime"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "duckdb>=1.1",
+    "polars>=1.10",
+    "pyarrow>=17",
+]
+
+[tool.uv]
+package = false

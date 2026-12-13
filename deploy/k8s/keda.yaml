@@ -1,0 +1,16 @@
+# Scale workers with the queue length (needs KEDA: https://keda.sh).
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: worker
+  namespace: minibox
+spec:
+  scaleTargetRef: { name: worker }
+  minReplicaCount: 1
+  maxReplicaCount: 50
+  triggers:
+    - type: redis
+      metadata:
+        address: redis.minibox.svc:6379
+        listName: mb:q:pending # REDIS_PREFIX + ":q:pending"
+        listLength: "2"        # target queued jobs per worker

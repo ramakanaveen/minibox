@@ -1,0 +1,286 @@
+//! Jobs: what a client may submit, how it is validated, and how it maps to a
+//! sandbox command.
+
+use crate::settings::Settings;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// A Python script; polars, duckdb and pyarrow are installed.
+    Python,
+    /// A DuckDB query; inputs are views named after their files (`data` for the first).
+    Sql,
+    /// A POSIX shell script.
+    Shell,
+}
+
+impl Kind {
+    pub fn code_file(self) -> &'static str {
+        match self {
+            Kind::Python => "main.py",
+            Kind::Sql => "query.sql",
+            Kind::Shell => "script.sh",
+        }
+    }
+
+    /// The command run inside the sandbox.
+    pub fn command(self) -> Vec<String> {
+        let v: &[&str] = match self {
+            Kind::Python => &["python", "-I", "-B", "/job/main.py"],
+            Kind::Sql => &["python", "-I", "-B", "/opt/runtime/sql_runner.py", "/job/query.sql"],
+            Kind::Shell => &["/bin/sh", "/job/script.sh"],
+        };
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Python => "python",
+            Kind::Sql => "sql",
+            Kind::Shell => "shell",
+        }
+    }
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitRequest {
+    pub kind: Kind,
+    pub code: String,
+    #[serde(default)]
+    pub inputs: Vec<InputRequest>,
+    pub timeout_s: Option<u64>,
+}
+
+#[derive(Deserialize, Debug)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum InputRequest {
+    /// A file uploaded through POST /v1/files.
+    File { file_id: String, name: Option<String> },
+    /// A path beneath the server's SHARE_ROOT (e.g. a NAS export).
+    Share { share_path: String, name: Option<String> },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum InputSpec {
+    File { file_id: String, name: String },
+    Share { path: String, name: String },
+}
+
+impl InputSpec {
+    pub fn name(&self) -> &str {
+        match self {
+            InputSpec::File { name, .. } | InputSpec::Share { name, .. } => name,
+        }
+    }
+}
+
+/// A validated job, stored as jobs/<id>/spec.json.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct JobSpec {
+    pub id: String,
+    pub kind: Kind,
+    pub inputs: Vec<InputSpec>,
+    pub timeout_s: u64,
+    pub created_at: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JobState {
+    Queued,
+    Running,
+    /// Exit code 0.
+    Succeeded,
+    /// The code ran and failed (non-zero exit or signal).
+    Failed,
+    Timeout,
+    /// The platform couldn't run the job (bad input file, sandbox failure).
+    Error,
+}
+
+impl JobState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobState::Queued => "queued",
+            JobState::Running => "running",
+            JobState::Succeeded => "succeeded",
+            JobState::Failed => "failed",
+            JobState::Timeout => "timeout",
+            JobState::Error => "error",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<JobState> {
+        Some(match s {
+            "queued" => JobState::Queued,
+            "running" => JobState::Running,
+            "succeeded" => JobState::Succeeded,
+            "failed" => JobState::Failed,
+            "timeout" => JobState::Timeout,
+            "error" => JobState::Error,
+            _ => return None,
+        })
+    }
+
+    pub fn is_terminal(self) -> bool {
+        !matches!(self, JobState::Queued | JobState::Running)
+    }
+}
+
+pub fn valid_file_id(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn valid_job_id(s: &str) -> bool {
+    uuid::Uuid::parse_str(s).is_ok_and(|u| u.hyphenated().to_string() == s)
+}
+
+/// A relative path under SHARE_ROOT: no absolute paths, `..`, empty or odd components.
+pub fn valid_share_path(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 1024
+        && !p.starts_with('/')
+        && p.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && !c.chars().any(|ch| ch.is_control()))
+}
+
+/// Check a submission and turn it into the inputs list and timeout.
+pub fn validate(req: &SubmitRequest, s: &Settings, file_exists: impl Fn(&str) -> bool) -> Result<(Vec<InputSpec>, u64), String> {
+    if req.code.trim().is_empty() {
+        return Err("code is empty".into());
+    }
+    if req.code.len() > s.max_code_bytes {
+        return Err(format!("code is larger than {} bytes", s.max_code_bytes));
+    }
+    if req.code.contains('\0') {
+        return Err("code contains a NUL byte".into());
+    }
+    if req.inputs.len() > s.max_inputs {
+        return Err(format!("at most {} inputs", s.max_inputs));
+    }
+    let timeout = req.timeout_s.unwrap_or(s.default_timeout_s);
+    if timeout == 0 || timeout > s.max_timeout_s {
+        return Err(format!("timeout_s must be between 1 and {}", s.max_timeout_s));
+    }
+
+    let mut out: Vec<InputSpec> = Vec::new();
+    for (i, input) in req.inputs.iter().enumerate() {
+        let default_name = if i == 0 { "data.parquet".to_string() } else { format!("data_{i}.parquet") };
+        let spec = match input {
+            InputRequest::File { file_id, name } => {
+                if !valid_file_id(file_id) {
+                    return Err(format!("inputs[{i}]: invalid file_id"));
+                }
+                if !file_exists(file_id) {
+                    return Err(format!("inputs[{i}]: unknown file_id {file_id}"));
+                }
+                InputSpec::File { file_id: file_id.clone(), name: name.clone().unwrap_or(default_name) }
+            }
+            InputRequest::Share { share_path, name } => {
+                if s.share_root.is_none() {
+                    return Err("share inputs are not enabled on this server (SHARE_ROOT)".into());
+                }
+                if !valid_share_path(share_path) {
+                    return Err(format!("inputs[{i}]: share_path must be a plain relative path"));
+                }
+                let base = share_path.rsplit('/').next().unwrap_or_default();
+                let fallback = if minibox::valid_name(base) { base.to_string() } else { default_name };
+                InputSpec::Share { path: share_path.clone(), name: name.clone().unwrap_or(fallback) }
+            }
+        };
+        if !minibox::valid_name(spec.name()) {
+            return Err(format!("inputs[{i}]: invalid name {:?} (letters, digits, . _ -; max 64)", spec.name()));
+        }
+        if out.iter().any(|o| o.name() == spec.name()) {
+            return Err(format!("inputs[{i}]: duplicate name {:?}", spec.name()));
+        }
+        out.push(spec);
+    }
+    Ok((out, timeout))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> Settings {
+        Settings::for_tests("/d".into(), "redis://x".into(), "t".into(), "/m".into())
+    }
+    fn fid(c: char) -> String {
+        std::iter::repeat(c).take(64).collect()
+    }
+    fn req(json: &str) -> SubmitRequest {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn parses_both_input_kinds() {
+        let r = req(&format!(r#"{{"kind":"sql","code":"select 1","inputs":[{{"file_id":"{}"}},{{"share_path":"a/b.parquet","name":"b.parquet"}}]}}"#, fid('a')));
+        assert!(matches!(r.inputs[0], InputRequest::File { .. }));
+        assert!(matches!(r.inputs[1], InputRequest::Share { .. }));
+        assert!(serde_json::from_str::<SubmitRequest>(r#"{"kind":"ruby","code":"x"}"#).is_err());
+        assert!(serde_json::from_str::<SubmitRequest>(r#"{"kind":"sql","code":"x","extra":1}"#).is_err());
+    }
+
+    #[test]
+    fn default_names_and_timeout() {
+        let r = req(&format!(r#"{{"kind":"python","code":"print(1)","inputs":[{{"file_id":"{a}"}},{{"file_id":"{a}"}}]}}"#, a = fid('a')));
+        let (inputs, t) = validate(&r, &settings(), |_| true).unwrap();
+        assert_eq!(inputs[0].name(), "data.parquet");
+        assert_eq!(inputs[1].name(), "data_1.parquet");
+        assert_eq!(t, 30);
+    }
+
+    #[test]
+    fn rejects_bad_submissions() {
+        let s = settings();
+        let a = fid('a');
+        let cases = [
+            (r#"{"kind":"python","code":"  "}"#.to_string(), "empty"),
+            (r#"{"kind":"python","code":"x","timeout_s":0}"#.into(), "timeout"),
+            (r#"{"kind":"python","code":"x","timeout_s":9999}"#.into(), "timeout"),
+            (r#"{"kind":"python","code":"x","inputs":[{"file_id":"nothex"}]}"#.into(), "invalid file_id"),
+            (format!(r#"{{"kind":"python","code":"x","inputs":[{{"file_id":"{a}","name":"../x"}}]}}"#), "invalid name"),
+            (format!(r#"{{"kind":"python","code":"x","inputs":[{{"file_id":"{a}","name":"x"}},{{"file_id":"{a}","name":"x"}}]}}"#), "duplicate"),
+            (r#"{"kind":"python","code":"x","inputs":[{"share_path":"a.parquet"}]}"#.into(), "not enabled"),
+        ];
+        for (json, why) in cases {
+            let err = validate(&req(&json), &s, |_| true).unwrap_err();
+            assert!(err.contains(why), "{json}: {err}");
+        }
+        let unknown = format!(r#"{{"kind":"python","code":"x","inputs":[{{"file_id":"{a}"}}]}}"#);
+        assert!(validate(&req(&unknown), &s, |_| false).unwrap_err().contains("unknown file_id"));
+        let big = format!(r#"{{"kind":"python","code":"{}"}}"#, "x".repeat(s.max_code_bytes + 1));
+        assert!(validate(&req(&big), &s, |_| true).is_err());
+    }
+
+    #[test]
+    fn share_paths() {
+        for ok in ["a.parquet", "dir/sub/b.parquet", "x y/z"] {
+            assert!(valid_share_path(ok), "{ok}");
+        }
+        for bad in ["", "/etc/passwd", "../x", "a/../b", "a//b", "a/./b", "a/\nb"] {
+            assert!(!valid_share_path(bad), "{bad:?}");
+        }
+        let mut s = settings();
+        s.share_root = Some("/nas".into());
+        let r = req(r#"{"kind":"sql","code":"select 1","inputs":[{"share_path":"sales/2024.parquet"}]}"#);
+        let (inputs, _) = validate(&r, &s, |_| true).unwrap();
+        assert_eq!(inputs[0], InputSpec::Share { path: "sales/2024.parquet".into(), name: "2024.parquet".into() });
+    }
+
+    #[test]
+    fn ids_and_states() {
+        assert!(valid_file_id(&fid('0')));
+        assert!(!valid_file_id(&fid('A')));
+        let id = uuid::Uuid::new_v4().to_string();
+        assert!(valid_job_id(&id));
+        assert!(!valid_job_id("../../etc"));
+        assert!(!valid_job_id(&id.to_uppercase()));
+        for st in ["queued", "running", "succeeded", "failed", "timeout", "error"] {
+            assert_eq!(JobState::parse(st).unwrap().as_str(), st);
+        }
+        assert!(JobState::Timeout.is_terminal() && !JobState::Running.is_terminal());
+    }
+}

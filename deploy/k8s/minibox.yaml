@@ -1,0 +1,189 @@
+# minibox on Kubernetes: API (stateless) + workers (one sandbox per pod) + Redis.
+#
+# Requirements:
+# - A ReadWriteMany volume for /data shared by API and workers (NFS, EFS,
+#   Filestore, CephFS...). Change storageClassName below.
+# - Nodes must allow unprivileged user namespaces
+#   (user.max_user_namespaces > 0; on Ubuntu 24.04 also
+#   kernel.apparmor_restrict_unprivileged_userns=0) and have Landlock enabled
+#   (kernel 5.13+, "landlock" in the LSM list). Workers refuse to start otherwise.
+# - The worker seccomp profile on every node, at
+#   /var/lib/kubelet/seccomp/minibox-worker.json (copy deploy/worker-seccomp.json,
+#   e.g. with a DaemonSet or the Security Profiles Operator).
+#
+# Image: build deploy/Dockerfile --target runtime and push it; replace the image below.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: minibox
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: minibox
+  namespace: minibox
+stringData:
+  API_KEYS: "change-me-1,change-me-2"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: minibox
+  namespace: minibox
+data:
+  REDIS_URL: redis://redis:6379
+  DATA_DIR: /data
+  MAX_UPLOAD_MB: "2048"
+  MAX_TIMEOUT_S: "300"
+  WORKER_SLOTS: "1"
+  SANDBOX_WORK_MB: "512"
+  SANDBOX_TMP_MB: "256"
+  RUST_LOG: info
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: minibox-data
+  namespace: minibox
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: nfs-client # <- a RWX storage class in your cluster
+  resources:
+    requests:
+      storage: 200Gi
+---
+# Redis: fine for a start; use a managed Redis (with persistence) in production.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  namespace: minibox
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: redis } }
+  template:
+    metadata: { labels: { app: redis } }
+    spec:
+      containers:
+        - name: redis
+          image: redis:7.4-alpine
+          args: ["--save", "", "--appendonly", "yes"]
+          ports: [{ containerPort: 6379 }]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: minibox
+spec:
+  selector: { app: redis }
+  ports: [{ port: 6379 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: minibox
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: minibox-api } }
+  template:
+    metadata: { labels: { app: minibox-api } }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: api
+          image: registry.example.com/minibox:latest
+          args: ["api"]
+          envFrom: [{ configMapRef: { name: minibox } }, { secretRef: { name: minibox } }]
+          ports: [{ containerPort: 8080 }]
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 } }
+          livenessProbe: { httpGet: { path: /healthz, port: 8080 }, periodSeconds: 20 }
+          resources:
+            requests: { cpu: 250m, memory: 256Mi }
+            limits: { memory: 1Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts: [{ name: data, mountPath: /data }]
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: minibox-data }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: minibox
+spec:
+  selector: { app: minibox-api }
+  ports: [{ port: 80, targetPort: 8080 }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: worker
+  namespace: minibox
+spec:
+  replicas: 4 # or let KEDA scale it (keda.yaml)
+  selector: { matchLabels: { app: minibox-worker } }
+  template:
+    metadata: { labels: { app: minibox-worker } }
+    spec:
+      # Optional kernel-exploit layer: run each worker pod in its own microVM.
+      # runtimeClassName: kata
+      terminationGracePeriodSeconds: 330 # longer than MAX_TIMEOUT_S: running jobs finish
+      automountServiceAccountToken: false # jobs must never see cluster credentials
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: Localhost
+          localhostProfile: minibox-worker.json
+        appArmorProfile: { type: Unconfined } # the default profile forbids mount() even in a user namespace
+      containers:
+        - name: worker
+          image: registry.example.com/minibox:latest
+          args: ["worker"]
+          envFrom: [{ configMapRef: { name: minibox } }, { secretRef: { name: minibox } }]
+          # With WORKER_SLOTS=1 these are the limits of one job.
+          resources:
+            requests: { cpu: "1", memory: 2Gi }
+            limits: { cpu: "2", memory: 2Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: tmp, mountPath: /tmp }
+            # NAS share for `share_path` inputs (set SHARE_ROOT=/share in the ConfigMap):
+            # - { name: share, mountPath: /share, readOnly: true }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: minibox-data }
+        - name: tmp
+          emptyDir: { medium: Memory, sizeLimit: 16Mi }
+        # - name: share
+        #   nfs: { server: nas.example.com, path: /exports/data, readOnly: true }
+---
+# Workers only talk to Redis; jobs have no network at all (empty network namespace).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: worker-egress
+  namespace: minibox
+spec:
+  podSelector: { matchLabels: { app: minibox-worker } }
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to: [{ podSelector: { matchLabels: { app: redis } } }]
+      ports: [{ port: 6379 }]
+    - ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }] # DNS for "redis"

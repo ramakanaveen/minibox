@@ -1,0 +1,13 @@
+[package]
+name = "minibox"
+version = "0.1.0"
+edition = "2021"
+description = "A tiny gVisor-style sandbox: seccomp user-notification supervisor that emulates file and network syscalls"
+license = "MIT"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true

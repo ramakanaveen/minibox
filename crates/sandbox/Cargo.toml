@@ -1,0 +1,22 @@
+[package]
+name = "minibox"
+description = "Layered Linux sandbox: namespaces, Landlock, seccomp allow-list and a syscall-emulating supervisor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "minibox"
+path = "src/lib.rs"
+
+[[bin]]
+name = "minibox"
+path = "src/main.rs"
+
+# The security core deliberately depends on nothing but libc.
+[dependencies]
+libc = "0.2"
+
+# Test-only: parse the JSON report in integration tests.
+[dev-dependencies]
+serde_json = "1"

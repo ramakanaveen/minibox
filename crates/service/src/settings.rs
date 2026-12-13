@@ -1,0 +1,145 @@
+//! Configuration, read from environment variables.
+
+use anyhow::{bail, Context, Result};
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    /// Shared storage for uploads and job directories (a volume, PVC or NAS
+    /// mount visible to the API and every worker).
+    pub data_dir: PathBuf,
+    pub redis_url: String,
+    /// Prefix for every Redis key (lets several deployments, or tests, share one Redis).
+    pub prefix: String,
+    pub bind: String,
+    /// Accepted bearer tokens. Empty = no auth (development only; logged loudly).
+    pub api_keys: Vec<String>,
+    pub max_upload_bytes: u64,
+    pub max_code_bytes: usize,
+    pub max_inputs: usize,
+    /// Reject new jobs with 429 when this many are waiting.
+    pub max_queue: usize,
+    pub minibox_bin: PathBuf,
+    /// Read-only root that `share_path` inputs are resolved beneath (a NAS mount).
+    pub share_root: Option<PathBuf>,
+    /// Concurrent sandboxes per worker. Keep 1 when the container's memory
+    /// limit is meant to be the per-job limit.
+    pub slots: usize,
+    pub default_timeout_s: u64,
+    pub max_timeout_s: u64,
+    pub max_attempts: i64,
+    pub job_ttl_s: u64,
+    pub work_mb: u64,
+    pub tmp_mb: u64,
+    pub mem_mb: Option<u64>,
+    pub nproc: u64,
+    /// Layers `minibox check` must report before a worker takes jobs.
+    pub required_layers: Vec<String>,
+}
+
+fn var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
+fn num<T: std::str::FromStr>(name: &str, default: T) -> Result<T> {
+    match var(name) {
+        Some(v) => v.trim().parse().ok().with_context(|| format!("{name} must be a number, got {v:?}")),
+        None => Ok(default),
+    }
+}
+
+impl Settings {
+    pub fn from_env() -> Result<Settings> {
+        let s = Settings {
+            data_dir: var("DATA_DIR").unwrap_or_else(|| "/data".into()).into(),
+            redis_url: var("REDIS_URL").unwrap_or_else(|| "redis://127.0.0.1:6379".into()),
+            prefix: var("REDIS_PREFIX").unwrap_or_else(|| "mb".into()),
+            bind: var("BIND").unwrap_or_else(|| "0.0.0.0:8080".into()),
+            api_keys: var("API_KEYS").map(|v| v.split(',').map(|k| k.trim().to_string()).filter(|k| !k.is_empty()).collect()).unwrap_or_default(),
+            max_upload_bytes: num::<u64>("MAX_UPLOAD_MB", 2048)? << 20,
+            max_code_bytes: num::<usize>("MAX_CODE_KB", 256)? << 10,
+            max_inputs: num("MAX_INPUTS", 16)?,
+            max_queue: num("MAX_QUEUE", 10_000)?,
+            minibox_bin: var("MINIBOX_BIN").unwrap_or_else(|| "/usr/local/bin/minibox".into()).into(),
+            share_root: var("SHARE_ROOT").map(PathBuf::from),
+            slots: num("WORKER_SLOTS", 1)?,
+            default_timeout_s: num("DEFAULT_TIMEOUT_S", 60)?,
+            max_timeout_s: num("MAX_TIMEOUT_S", 300)?,
+            max_attempts: num("MAX_ATTEMPTS", 3)?,
+            job_ttl_s: num("JOB_TTL_S", 7 * 24 * 3600)?,
+            work_mb: num("SANDBOX_WORK_MB", 512)?,
+            tmp_mb: num("SANDBOX_TMP_MB", 256)?,
+            mem_mb: var("SANDBOX_MEM_MB").map(|v| v.parse()).transpose().context("SANDBOX_MEM_MB")?,
+            nproc: num("SANDBOX_NPROC", 256)?,
+            required_layers: var("REQUIRED_LAYERS")
+                .unwrap_or_else(|| "namespaces,landlock,seccomp,sentry".into())
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        };
+        s.validate()?;
+        Ok(s)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.slots == 0 || self.max_timeout_s == 0 || self.default_timeout_s > self.max_timeout_s {
+            bail!("WORKER_SLOTS must be >= 1 and DEFAULT_TIMEOUT_S <= MAX_TIMEOUT_S");
+        }
+        for l in &self.required_layers {
+            if !["namespaces", "landlock", "seccomp", "sentry", "proc"].contains(&l.as_str()) {
+                bail!("REQUIRED_LAYERS: unknown layer {l:?}");
+            }
+        }
+        if !self.prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            bail!("REDIS_PREFIX may only contain letters, digits, - and _");
+        }
+        Ok(())
+    }
+
+    /// Defaults for tests: everything local, no auth.
+    pub fn for_tests(data_dir: PathBuf, redis_url: String, prefix: String, minibox_bin: PathBuf) -> Settings {
+        Settings {
+            data_dir,
+            redis_url,
+            prefix,
+            bind: "127.0.0.1:0".into(),
+            api_keys: Vec::new(),
+            max_upload_bytes: 64 << 20,
+            max_code_bytes: 64 << 10,
+            max_inputs: 4,
+            max_queue: 1000,
+            minibox_bin,
+            share_root: None,
+            slots: 2,
+            default_timeout_s: 30,
+            max_timeout_s: 60,
+            max_attempts: 3,
+            job_ttl_s: 3600,
+            work_mb: 64,
+            tmp_mb: 64,
+            mem_mb: None,
+            nproc: 256,
+            required_layers: vec!["namespaces".into(), "landlock".into(), "seccomp".into(), "sentry".into()],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_bad_values() {
+        let mut s = Settings::for_tests("/d".into(), "redis://x".into(), "t".into(), "/m".into());
+        assert!(s.validate().is_ok());
+        s.required_layers.push("magic".into());
+        assert!(s.validate().is_err());
+        s.required_layers.pop();
+        s.prefix = "a:b".into();
+        assert!(s.validate().is_err());
+        s.prefix = "ok".into();
+        s.default_timeout_s = 999;
+        assert!(s.validate().is_err());
+    }
+}

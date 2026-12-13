@@ -207,7 +207,7 @@ Linux is required. On macOS everything runs in Docker:
 
 ```bash
 dev/test.sh        # build + all tests (runtime, unit, escape suite, functional, service)
-dev/shell.sh       # Linux shell; binaries in /home/dev/target/release (or dev/shell.sh -c 'CMD')
+dev/shell.sh       # Linux shell (or dev/shell.sh -c 'CMD'); `cargo build --release` puts binaries in /home/dev/target/release
 dev/smoke.sh       # (inside dev/shell.sh) Python/SQL/shell jobs over a 1M-row file
 deploy/e2e.sh      # full docker compose deployment test
 ```

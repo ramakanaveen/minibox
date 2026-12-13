@@ -28,6 +28,7 @@ The dev image already installs the demo profile at `/opt/minibox-profiles/quant-
 
 ```sh
 dev/shell.sh
+cargo build --release
 export PATH=/home/dev/target/release:$PATH MINIBOX_BIN=/home/dev/target/release/minibox
 cd /src
 boxd run --profile quant-demo \

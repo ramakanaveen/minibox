@@ -11,7 +11,7 @@ You need Linux, or Docker on any OS. Everything runs in the dev container:
 ```bash
 dev/test.sh                     # build + every test (needs Docker); pass cargo test args to filter
 dev/test.sh -p minibox escape   # e.g. only the escape suite
-dev/shell.sh                    # a Linux shell; binaries end up in /home/dev/target/release
+dev/shell.sh                    # a Linux shell; `cargo build --release` puts binaries in /home/dev/target/release
 deploy/e2e.sh                   # the docker compose deployment, end to end
 ```
 
@@ -83,6 +83,7 @@ When legitimate code fails with `ENOSYS` ("Function not implemented"):
 
    ```bash
    dev/shell.sh
+   cargo build --release
    M=/home/dev/target/release/minibox
    $M --learn -- python3 -c "import the_library; ..."
    ```
@@ -95,7 +96,7 @@ When legitimate code fails with `ENOSYS` ("Function not implemented"):
 4. Regenerate the worker container profile and commit it:
 
    ```bash
-   dev/shell.sh -c '/home/dev/target/release/minibox docker-seccomp' > deploy/worker-seccomp.json
+   dev/shell.sh -c 'cargo build --release -q && /home/dev/target/release/minibox docker-seccomp' > deploy/worker-seccomp.json
    ```
 
 5. Note the change in the commit message: which call, why it's needed and why it's safe.

@@ -10,3 +10,11 @@ license = "MIT"
 [profile.release]
 opt-level = 3
 lto = true
+
+# The test suite (dev/test.sh, CI): optimised like release but without LTO,
+# which relinks every test binary with all its dependencies and can't be
+# cached. Shipped binaries keep `--release` (LTO); deploy/e2e.sh tests those.
+[profile.ci]
+inherits = "release"
+lto = false
+incremental = false

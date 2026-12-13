@@ -28,7 +28,7 @@ jobs:
           path: |
             ${{ env.MINIBOX_TARGET }}
             ${{ env.MINIBOX_CARGO_REGISTRY }}
-          key: cargo-lint-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'deploy/Dockerfile') }}
+          key: cargo-lint-${{ runner.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'deploy/Dockerfile') }}
           restore-keys: cargo-lint-${{ runner.arch }}-
       - name: Cache directories writable by the container user (uid 1000)
         run: mkdir -p "$MINIBOX_TARGET" "$MINIBOX_CARGO_REGISTRY" && chmod -R a+rwX "$MINIBOX_TARGET" "$MINIBOX_CARGO_REGISTRY"
@@ -55,7 +55,7 @@ jobs:
           path: |
             ${{ env.MINIBOX_TARGET }}
             ${{ env.MINIBOX_CARGO_REGISTRY }}
-          key: cargo-test-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'deploy/Dockerfile') }}
+          key: cargo-test-${{ matrix.arch }}-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'deploy/Dockerfile') }}
           restore-keys: cargo-test-${{ matrix.arch }}-
       - name: Cache directories writable by the container user (uid 1000)
         run: mkdir -p "$MINIBOX_TARGET" "$MINIBOX_CARGO_REGISTRY" && chmod -R a+rwX "$MINIBOX_TARGET" "$MINIBOX_CARGO_REGISTRY"

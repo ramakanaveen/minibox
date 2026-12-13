@@ -1,6 +1,6 @@
 #!/bin/bash
 # Manual smoke run inside the dev container: Python, SQL and shell jobs over a 1M-row file.
-# Usage (inside dev/shell.sh): dev/smoke.sh [extra minibox flags]
+# Usage (inside dev/shell.sh, after `cargo build --release`): dev/smoke.sh [extra minibox flags]
 set -u
 PY=/opt/runtime/.venv/bin/python; M=${MINIBOX:-/home/dev/target/release/minibox}; D=$(mktemp -d)
 $PY -c "

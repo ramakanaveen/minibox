@@ -1,9 +1,10 @@
 # Project context
 
 ## Goal
-Run untrusted code (Python / DuckDB SQL / shell, usually written by an LLM) over Parquet files that users upload or that sit on a NAS share. The service must be safe against hostile code and must scale horizontally.
+Build a simple, independent Linux application that runs untrusted scripts against approved libraries, typed parameters and read-only data files. Collect bounded logs, optional structured results and output files. A human or an LLM can supply the script. Keep domain logic in the libraries and scripts.
 
-Original motivation: an LLM summarising database results hallucinated numbers. The fix is the **code-interpreter pattern**: the LLM writes code, the code runs in a sandbox over the real data, and the LLM only writes prose around the numbers the sandbox returns.
+## Next implementation
+Follow [the build instructions](docs/script-execution.md) in order. Start with a local Python profile, a packaged example quant library, an offline data snapshot and a parameterised script. Reuse the same execution path for the optional HTTP service. Preserve v1 and the filesystem queue. Keep the sandbox independent of languages and business domains. The proposed interfaces in the handoff are targets, not current features.
 
 ## Layout (Cargo workspace, v0.3; v0.2 rewrite 13 Dec 2026; Redis removed in v0.3)
 - `crates/sandbox`: package/binary **`minibox`**, library + CLI. Runtime dependency: `libc` only.
@@ -70,7 +71,5 @@ Implementation notes:
 - No per-job cgroup: memory is limited by the container, with `WORKER_SLOTS=1`.
 - `/proc` is off by default.
 
-## Not built yet / open questions
-- `docs/review-and-queue-plan.md`: review findings are fixed; Redis was replaced by the file queue in v0.3.
-- The LLM side (tool definition, retries on stderr, number verifier) from the original plan. It should call this service's API.
-- Which LLM provider/SDK, and where it deploys (which Kubernetes or Docker host).
+## Scope
+Keep standalone operation on local disk. Existing split deployments remain supported. LLM providers, application-side verification, live data services and distributed infrastructure are outside this implementation.

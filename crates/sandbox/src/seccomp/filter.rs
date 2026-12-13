@@ -88,13 +88,13 @@ fn arg_in(arg_off: u32, values: &[u32], deny: u32) -> Vec<sock_filter> {
 }
 
 pub fn build(o: &Options) -> Vec<sock_filter> {
-    let mut p = Vec::new();
-
-    // Wrong architecture (e.g. the 32-bit ABI) -> kill.
-    p.push(stmt(LD_W_ABS, OFF_ARCH));
-    p.push(jump(JEQ_K, AUDIT_ARCH, 1, 0));
-    p.push(stmt(RET_K, RET_KILL_PROCESS));
-    p.push(stmt(LD_W_ABS, OFF_NR));
+    let mut p = vec![
+        // Wrong architecture (e.g. the 32-bit ABI) -> kill.
+        stmt(LD_W_ABS, OFF_ARCH),
+        jump(JEQ_K, AUDIT_ARCH, 1, 0),
+        stmt(RET_K, RET_KILL_PROCESS),
+        stmt(LD_W_ABS, OFF_NR),
+    ];
     // x32 ABI syscalls on x86_64 -> kill.
     #[cfg(target_arch = "x86_64")]
     {

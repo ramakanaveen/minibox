@@ -1,14 +1,31 @@
 //! A reliable job queue on Redis.
 //!
 //! ```text
-//! <p>:q:pending            list of job ids waiting (LPUSH in, BLMOVE out)
-//! <p>:q:proc:<worker>      jobs a worker has claimed; removed when done
-//! <p>:job:<id>             hash with the job's status fields (expires after JOB_TTL_S)
+//! <p>:q:pending            list of job ids waiting (LPUSH in, BLMOVE out of the right end)
+//! <p>:q:proc:<worker>      jobs a worker has claimed; removed when it finishes them
+//! <p>:job:<id>             hash with the job's status fields
 //! <p>:worker:<worker>      heartbeat key, expires if the worker dies
-//! <p>:workers              set of worker ids ever seen (for the reaper)
+//! <p>:workers              set of worker ids seen (for the reaper)
+//! <p>:lock:<name>          locks for periodic chores
 //! ```
-//! Claiming moves the id atomically from pending to the worker's list, so a
-//! crashed worker never loses a job: the reaper moves its list back.
+//!
+//! Every state change is one Lua script, so it is atomic and can't be half
+//! done when a process or connection dies in the middle:
+//!
+//! - `enqueue`: checks the queue bound and queues the job, or refuses it.
+//! - `claim`: BLMOVE moves the id from pending to the worker's list.
+//! - `start`: skips jobs that already finished or expired; otherwise counts
+//!   the attempt and records its unique token.
+//! - `complete`: commits the outcome *only if* the caller's token is still the
+//!   job's current attempt, and removes the id from the worker's list in the
+//!   same step. A late, superseded attempt can never overwrite a result.
+//! - `reap`: for a worker whose heartbeat expired (re-checked inside the
+//!   script), drops finished or expired jobs, fails jobs out of attempts, and
+//!   re-queues the rest, all before any other worker can see them.
+//!
+//! Retention: a job hash expires JOB_TTL_S after it was queued (the most a job
+//! may wait), refreshed when it starts, and again from completion, so results
+//! are kept JOB_TTL_S after they exist. No script ever recreates an expired hash.
 
 use anyhow::{Context, Result};
 use redis::aio::MultiplexedConnection;
@@ -26,6 +43,95 @@ pub struct Queue {
 
 pub fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Statuses after which a job never runs again. Keep in sync with JobState::is_terminal.
+const TERMINAL_LUA: &str = "local function terminal(s) return s == 'succeeded' or s == 'failed' or s == 'timeout' or s == 'error' end\n";
+
+const ENQUEUE: &str = r"
+if redis.call('LLEN', KEYS[2]) >= tonumber(ARGV[2]) then return 0 end
+redis.call('HSET', KEYS[1], 'status', 'queued', 'kind', ARGV[3], 'created_at', ARGV[4], 'attempts', 0)
+redis.call('EXPIRE', KEYS[1], ARGV[5])
+redis.call('LPUSH', KEYS[2], ARGV[1])
+return 1
+";
+
+const START: &str = r"
+if redis.call('EXISTS', KEYS[1]) == 0 then
+  redis.call('LREM', KEYS[2], 1, ARGV[1])
+  return {'gone', 0}
+end
+if terminal(redis.call('HGET', KEYS[1], 'status')) then
+  redis.call('LREM', KEYS[2], 1, ARGV[1])
+  return {'finished', 0}
+end
+local attempts = redis.call('HINCRBY', KEYS[1], 'attempts', 1)
+redis.call('HSET', KEYS[1], 'status', 'running', 'worker', ARGV[2], 'attempt', ARGV[3], 'started_at', ARGV[4])
+redis.call('EXPIRE', KEYS[1], ARGV[5])
+return {'run', attempts}
+";
+
+const COMPLETE: &str = r"
+redis.call('LREM', KEYS[2], 1, ARGV[1])
+if redis.call('EXISTS', KEYS[1]) == 0 then return 'gone' end
+if redis.call('HGET', KEYS[1], 'attempt') ~= ARGV[2] or terminal(redis.call('HGET', KEYS[1], 'status')) then
+  return 'stale'
+end
+redis.call('HSET', KEYS[1], 'run', ARGV[2], unpack(ARGV, 4))
+redis.call('EXPIRE', KEYS[1], ARGV[3])
+return 'ok'
+";
+
+const REAP: &str = r"
+if redis.call('EXISTS', KEYS[3]) == 1 then return {} end
+local requeued = {}
+while true do
+  local id = redis.call('RPOP', KEYS[1])
+  if not id then break end
+  local job = ARGV[5] .. ':job:' .. id
+  if redis.call('EXISTS', job) == 1 and not terminal(redis.call('HGET', job, 'status')) then
+    local attempts = tonumber(redis.call('HGET', job, 'attempts') or '0')
+    if attempts >= tonumber(ARGV[2]) then
+      redis.call('HSET', job, 'status', 'error', 'error', 'worker died ' .. attempts .. ' times while running this job', 'finished_at', ARGV[3])
+      redis.call('EXPIRE', job, ARGV[4])
+    else
+      redis.call('HSET', job, 'status', 'queued')
+      redis.call('RPUSH', KEYS[2], id)
+      table.insert(requeued, id)
+    end
+  end
+end
+redis.call('SREM', KEYS[4], ARGV[1])
+return requeued
+";
+
+const SET_IF_EXISTS: &str = r"
+if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end
+redis.call('HSET', KEYS[1], unpack(ARGV))
+return 1
+";
+
+/// Result of `start`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Start {
+    /// Run it: this is attempt number `attempts`.
+    Run { attempts: i64 },
+    /// Already finished (e.g. its completion was committed but the worker
+    /// died before learning so). Nothing to do.
+    Finished,
+    /// The job's record expired while it was queued. Nothing to do.
+    Gone,
+}
+
+/// Result of `complete`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Complete {
+    /// The outcome is committed.
+    Committed,
+    /// Another attempt superseded this one (or already finished the job); its outcome was discarded.
+    Stale,
+    /// The job's record expired.
+    Gone,
 }
 
 impl Queue {
@@ -51,8 +157,15 @@ impl Queue {
     pub fn processing_key(&self, worker: &str) -> String {
         self.k(&format!("q:proc:{worker}"))
     }
-    fn job_key(&self, id: &str) -> String {
+    pub fn job_key(&self, id: &str) -> String {
         self.k(&format!("job:{id}"))
+    }
+    fn heartbeat_key(&self, worker: &str) -> String {
+        self.k(&format!("worker:{worker}"))
+    }
+
+    fn script(body: &str) -> redis::Script {
+        redis::Script::new(&format!("{TERMINAL_LUA}{body}"))
     }
 
     pub async fn ping(&self) -> Result<()> {
@@ -66,29 +179,20 @@ impl Queue {
         Ok(redis::cmd("LLEN").arg(self.pending_key()).query_async(&mut c).await?)
     }
 
-    pub async fn enqueue(&self, id: &str, kind: &str) -> Result<()> {
+    /// Queue a job unless `max_queue` jobs are already waiting. Returns false when full.
+    pub async fn enqueue(&self, id: &str, kind: &str, max_queue: usize) -> Result<bool> {
         let mut c = self.conn.clone();
-        redis::pipe()
-            .atomic()
-            .cmd("HSET")
-            .arg(self.job_key(id))
-            .arg(&[("status", "queued"), ("kind", kind)])
-            .arg("created_at")
-            .arg(now())
-            .arg("attempts")
-            .arg(0)
-            .ignore()
-            .cmd("EXPIRE")
-            .arg(self.job_key(id))
-            .arg(self.ttl_s)
-            .ignore()
-            .cmd("LPUSH")
-            .arg(self.pending_key())
+        let n: i64 = Self::script(ENQUEUE)
+            .key(self.job_key(id))
+            .key(self.pending_key())
             .arg(id)
-            .ignore()
-            .query_async::<()>(&mut c)
+            .arg(max_queue)
+            .arg(kind)
+            .arg(now())
+            .arg(self.ttl_s)
+            .invoke_async(&mut c)
             .await?;
-        Ok(())
+        Ok(n == 1)
     }
 
     pub async fn get(&self, id: &str) -> Result<Option<HashMap<String, String>>> {
@@ -97,20 +201,16 @@ impl Queue {
         Ok((!h.is_empty()).then_some(h))
     }
 
-    pub async fn set(&self, id: &str, fields: &[(&str, String)]) -> Result<()> {
+    /// Set fields on an existing job; never recreates an expired one. Returns whether it existed.
+    pub async fn set(&self, id: &str, fields: &[(&str, String)]) -> Result<bool> {
         let mut c = self.conn.clone();
-        let mut cmd = redis::cmd("HSET");
-        cmd.arg(self.job_key(id));
+        let script = Self::script(SET_IF_EXISTS);
+        let mut inv = script.key(self.job_key(id));
         for (k, v) in fields {
-            cmd.arg(*k).arg(v);
+            inv.arg(*k).arg(v);
         }
-        cmd.query_async::<()>(&mut c).await?;
-        Ok(())
-    }
-
-    pub async fn incr_attempts(&self, id: &str) -> Result<i64> {
-        let mut c = self.conn.clone();
-        Ok(redis::cmd("HINCRBY").arg(self.job_key(id)).arg("attempts").arg(1).query_async(&mut c).await?)
+        let n: i64 = inv.invoke_async(&mut c).await?;
+        Ok(n == 1)
     }
 
     /// Wait up to `wait` for a job and move it to this worker's list.
@@ -125,18 +225,49 @@ impl Queue {
             .await?)
     }
 
-    /// The worker is done with `id` (whatever the outcome).
-    pub async fn ack(&self, worker: &str, id: &str) -> Result<()> {
+    /// Begin attempt `token` of a claimed job.
+    pub async fn start(&self, id: &str, worker: &str, token: &str) -> Result<Start> {
         let mut c = self.conn.clone();
-        let _: i64 = redis::cmd("LREM").arg(self.processing_key(worker)).arg(1).arg(id).query_async(&mut c).await?;
-        Ok(())
+        let (what, attempts): (String, i64) = Self::script(START)
+            .key(self.job_key(id))
+            .key(self.processing_key(worker))
+            .arg(id)
+            .arg(worker)
+            .arg(token)
+            .arg(now())
+            .arg(self.ttl_s)
+            .invoke_async(&mut c)
+            .await?;
+        Ok(match what.as_str() {
+            "run" => Start::Run { attempts },
+            "finished" => Start::Finished,
+            _ => Start::Gone,
+        })
+    }
+
+    /// Commit attempt `token`'s outcome and remove the job from the worker's
+    /// list, atomically. Also records `run` = token, the attempt whose files are the result.
+    pub async fn complete(&self, id: &str, worker: &str, token: &str, fields: &[(&str, String)]) -> Result<Complete> {
+        let mut c = self.conn.clone();
+        let script = Self::script(COMPLETE);
+        let mut inv = script.key(self.job_key(id));
+        inv.key(self.processing_key(worker)).arg(id).arg(token).arg(self.ttl_s);
+        for (k, v) in fields {
+            inv.arg(*k).arg(v);
+        }
+        let r: String = inv.invoke_async(&mut c).await?;
+        Ok(match r.as_str() {
+            "ok" => Complete::Committed,
+            "stale" => Complete::Stale,
+            _ => Complete::Gone,
+        })
     }
 
     pub async fn heartbeat(&self, worker: &str, ttl: Duration) -> Result<()> {
         let mut c = self.conn.clone();
         redis::pipe()
             .cmd("SET")
-            .arg(self.k(&format!("worker:{worker}")))
+            .arg(self.heartbeat_key(worker))
             .arg(now())
             .arg("EX")
             .arg(ttl.as_secs().max(1))
@@ -150,41 +281,31 @@ impl Queue {
         Ok(())
     }
 
-    /// Move jobs claimed by workers whose heartbeat expired back to pending
-    /// (or fail them after too many attempts). Returns the re-queued ids.
+    /// Recover the jobs of workers whose heartbeat expired: re-queue them, or
+    /// fail them after `max_attempts`. Returns the re-queued ids.
     pub async fn reap(&self, max_attempts: i64) -> Result<Vec<String>> {
         let mut c = self.conn.clone();
         let workers: Vec<String> = redis::cmd("SMEMBERS").arg(self.k("workers")).query_async(&mut c).await?;
         let mut requeued = Vec::new();
         for w in workers {
-            let alive: bool = redis::cmd("EXISTS").arg(self.k(&format!("worker:{w}"))).query_async(&mut c).await?;
-            if alive {
-                continue;
-            }
-            loop {
-                let id: Option<String> = redis::cmd("LMOVE")
-                    .arg(self.processing_key(&w))
-                    .arg(self.pending_key())
-                    .arg("RIGHT")
-                    .arg("LEFT")
-                    .query_async(&mut c)
-                    .await?;
-                let Some(id) = id else { break };
-                let attempts: i64 = redis::cmd("HGET").arg(self.job_key(&id)).arg("attempts").query_async::<Option<i64>>(&mut c).await?.unwrap_or(0);
-                if attempts >= max_attempts {
-                    let _: i64 = redis::cmd("LREM").arg(self.pending_key()).arg(1).arg(&id).query_async(&mut c).await?;
-                    self.set(&id, &[("status", "error".into()), ("error", format!("worker died {attempts} times while running this job")), ("finished_at", now().to_string())]).await?;
-                } else {
-                    self.set(&id, &[("status", "queued".into())]).await?;
-                    requeued.push(id);
-                }
-            }
-            let _: i64 = redis::cmd("SREM").arg(self.k("workers")).arg(&w).query_async(&mut c).await?;
+            let ids: Vec<String> = Self::script(REAP)
+                .key(self.processing_key(&w))
+                .key(self.pending_key())
+                .key(self.heartbeat_key(&w))
+                .key(self.k("workers"))
+                .arg(&w)
+                .arg(max_attempts)
+                .arg(now())
+                .arg(self.ttl_s)
+                .arg(&self.prefix)
+                .invoke_async(&mut c)
+                .await?;
+            requeued.extend(ids);
         }
         Ok(requeued)
     }
 
-    /// Simple distributed lock for periodic chores (reaper, janitor).
+    /// Simple distributed lock for periodic chores (reaper, sweep).
     pub async fn try_lock(&self, name: &str, ttl: Duration) -> Result<bool> {
         let mut c = self.conn.clone();
         let r: Option<String> =

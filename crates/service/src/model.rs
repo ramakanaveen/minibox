@@ -145,6 +145,37 @@ pub fn valid_share_path(p: &str) -> bool {
         && p.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && !c.chars().any(|ch| ch.is_control()))
 }
 
+/// The DuckDB view an SQL input becomes. Keep in sync with `view_name` in runtime/sql_runner.py.
+pub fn sql_view_name(file_name: &str) -> String {
+    let stem = file_name.split('.').next().unwrap_or_default();
+    let mut v: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect();
+    if v.is_empty() {
+        v = "input".into();
+    }
+    if v.starts_with(|c: char| c.is_ascii_digit()) {
+        v = format!("t_{v}");
+    }
+    v
+}
+
+/// SQL inputs must map to distinct views (DuckDB names are case-insensitive),
+/// and `data` is reserved for the first input.
+fn check_sql_views(inputs: &[InputSpec]) -> Result<(), String> {
+    let mut seen: Vec<(String, &str)> = Vec::new();
+    for (i, input) in inputs.iter().enumerate() {
+        let view = sql_view_name(input.name());
+        let key = view.to_lowercase();
+        if key == "data" && i > 0 {
+            return Err(format!("inputs[{i}]: {:?} would be the SQL view `data`, which is reserved for the first input; rename it", input.name()));
+        }
+        if let Some((_, other)) = seen.iter().find(|(k, _)| *k == key) {
+            return Err(format!("inputs[{i}]: {:?} and {other:?} would both be the SQL view `{view}`; rename one", input.name()));
+        }
+        seen.push((key, input.name()));
+    }
+    Ok(())
+}
+
 /// Check a submission and turn it into the inputs list and timeout.
 pub fn validate(req: &SubmitRequest, s: &Settings, file_exists: impl Fn(&str) -> bool) -> Result<(Vec<InputSpec>, u64), String> {
     if req.code.trim().is_empty() {
@@ -197,6 +228,9 @@ pub fn validate(req: &SubmitRequest, s: &Settings, file_exists: impl Fn(&str) ->
         }
         out.push(spec);
     }
+    if req.kind == Kind::Sql {
+        check_sql_views(&out)?;
+    }
     Ok((out, timeout))
 }
 
@@ -208,7 +242,7 @@ mod tests {
         Settings::for_tests("/d".into(), "redis://x".into(), "t".into(), "/m".into())
     }
     fn fid(c: char) -> String {
-        std::iter::repeat(c).take(64).collect()
+        std::iter::repeat_n(c, 64).collect()
     }
     fn req(json: &str) -> SubmitRequest {
         serde_json::from_str(json).unwrap()
@@ -253,6 +287,30 @@ mod tests {
         assert!(validate(&req(&unknown), &s, |_| false).unwrap_err().contains("unknown file_id"));
         let big = format!(r#"{{"kind":"python","code":"{}"}}"#, "x".repeat(s.max_code_bytes + 1));
         assert!(validate(&req(&big), &s, |_| true).is_err());
+    }
+
+    #[test]
+    fn sql_view_names_must_be_unambiguous() {
+        assert_eq!(sql_view_name("sales.parquet"), "sales");
+        assert_eq!(sql_view_name("2024-sales.parquet"), "t_2024_sales");
+        assert_eq!(sql_view_name(".x"), "input");
+        let s = settings();
+        let a = fid('a');
+        let sub = |kind: &str, names: &[&str]| {
+            let inputs: Vec<String> = names.iter().map(|n| format!(r#"{{"file_id":"{a}","name":"{n}"}}"#)).collect();
+            req(&format!(r#"{{"kind":"{kind}","code":"x","inputs":[{}]}}"#, inputs.join(",")))
+        };
+        for (names, why) in [
+            (vec!["a-b.parquet", "a_b.parquet"], "both be the SQL view `a_b`"),
+            (vec!["Sales.parquet", "sales.csv"], "both be the SQL view"),
+            (vec!["x.parquet", "data.parquet"], "reserved for the first input"),
+            (vec!["x.parquet", "DATA"], "reserved for the first input"),
+        ] {
+            let err = validate(&sub("sql", &names), &s, |_| true).unwrap_err();
+            assert!(err.contains(why), "{names:?}: {err}");
+            assert!(validate(&sub("python", &names), &s, |_| true).is_ok(), "only SQL jobs care about view names");
+        }
+        assert!(validate(&sub("sql", &["data.parquet", "b.parquet"]), &s, |_| true).is_ok(), "`data` as the first input is fine");
     }
 
     #[test]

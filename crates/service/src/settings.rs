@@ -29,6 +29,8 @@ pub struct Settings {
     pub max_timeout_s: u64,
     pub max_attempts: i64,
     pub job_ttl_s: u64,
+    /// Delete uploads not used (uploaded again or referenced by a job) for this many days; 0 = keep forever.
+    pub upload_ttl_days: u64,
     pub work_mb: u64,
     pub tmp_mb: u64,
     pub mem_mb: Option<u64>,
@@ -67,6 +69,7 @@ impl Settings {
             max_timeout_s: num("MAX_TIMEOUT_S", 300)?,
             max_attempts: num("MAX_ATTEMPTS", 3)?,
             job_ttl_s: num("JOB_TTL_S", 7 * 24 * 3600)?,
+            upload_ttl_days: num("UPLOAD_TTL_DAYS", 7)?,
             work_mb: num("SANDBOX_WORK_MB", 512)?,
             tmp_mb: num("SANDBOX_TMP_MB", 256)?,
             mem_mb: var("SANDBOX_MEM_MB").map(|v| v.parse()).transpose().context("SANDBOX_MEM_MB")?,
@@ -80,6 +83,11 @@ impl Settings {
         };
         s.validate()?;
         Ok(s)
+    }
+
+    /// How long an unused upload is kept, or None to keep uploads forever.
+    pub fn upload_ttl(&self) -> Option<std::time::Duration> {
+        (self.upload_ttl_days > 0).then(|| std::time::Duration::from_secs(self.upload_ttl_days * 24 * 3600))
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -116,6 +124,7 @@ impl Settings {
             max_timeout_s: 60,
             max_attempts: 3,
             job_ttl_s: 3600,
+            upload_ttl_days: 7,
             work_mb: 64,
             tmp_mb: 64,
             mem_mb: None,
@@ -141,5 +150,14 @@ mod tests {
         s.prefix = "ok".into();
         s.default_timeout_s = 999;
         assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn upload_ttl() {
+        let mut s = Settings::for_tests("/d".into(), "redis://x".into(), "t".into(), "/m".into());
+        s.upload_ttl_days = 3;
+        assert_eq!(s.upload_ttl(), Some(std::time::Duration::from_secs(3 * 86400)));
+        s.upload_ttl_days = 0;
+        assert_eq!(s.upload_ttl(), None, "0 keeps uploads forever");
     }
 }

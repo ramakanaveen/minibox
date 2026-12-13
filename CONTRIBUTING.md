@@ -45,7 +45,8 @@ On a Linux host with user namespaces and Landlock you can also run `cargo test` 
 | Unit | `src/**` (`#[cfg(test)]`) | Pure logic: BPF generation (with a small BPF interpreter), path rules, validation, report JSON. |
 | Escape | `crates/sandbox/tests/escape.rs` | Hostile code against the real sandbox. |
 | Functional | `crates/sandbox/tests/functional.rs` | Real Python, SQL and shell jobs over real Parquet files. |
-| Service | `crates/service/tests/service.rs` | API router + real Redis + real workers + real sandboxes. |
+| Service | `crates/service/tests/service.rs` | API router + real Redis + real workers + real sandboxes: queue races, crash recovery, retention, graceful shutdown. |
+| Runtime | `runtime/tests/` | The SQL runner: input order, view names, exact values, streaming (pytest via `uv`; `dev/test.sh` runs it first). |
 | End to end | `deploy/e2e.sh` | The compose deployment: 50 jobs on 3 workers, a killed worker, the example client. |
 
 ### Writing an escape test

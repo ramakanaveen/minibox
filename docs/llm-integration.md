@@ -138,6 +138,7 @@ def answer(question: str) -> str:
 Notes:
 - **Retries:** `failed` and `timeout` are worth retrying with feedback, because the model can fix its code. `error` usually isn't the model's fault; if it repeats, check your deployment.
 - **Trim output:** keep the *tail* of `stderr`, where Python puts the actual exception.
+- **Exact decimals:** SQL results return fractional `DECIMAL` values as strings with every digit (`"1234.5600"`), so money values aren't rounded on the way. Pass them to the model as they are.
 - **Timeouts:** choose per question. Most aggregations over millions of rows take well under a second.
 - **Concurrency:** for many users, call `mb.submit(...)` and `mb.wait(...)` from a thread pool, or reimplement the client with an async HTTP library. The API returns `429` when the queue is full; back off and retry.
 

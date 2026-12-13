@@ -41,6 +41,7 @@ curl -H "Authorization: Bearer $KEY" --data-binary @sales.parquet http://host:80
 ```
 
 - `file_id` is the SHA-256 of the file's bytes. Uploading the same bytes again returns the same id and stores nothing new, so follow-up questions about the same data reuse it.
+- Uploads not used for `UPLOAD_TTL_DAYS` (default 7) are deleted. Uploading the file again, or submitting a job that reads it, counts as use. An upload is never deleted while a job that was accepted with it hasn't finished, however long that job waits in the queue. After deletion, jobs that name the `file_id` get `400 unknown file_id`; upload the file again to get the same id back.
 - The body is streamed to disk, so large files don't need to fit in memory.
 
 | Status | When |
@@ -91,7 +92,7 @@ Each input appears read-only at `/input/<name>`:
 |---|---|
 | `202` | Queued. |
 | `400` | Invalid JSON, unknown field, bad kind, empty or oversized code, bad timeout, unknown `file_id`, invalid or duplicate input name, bad `share_path`, or share inputs used without `SHARE_ROOT`. The message says which. |
-| `429` | The queue holds `MAX_QUEUE` jobs already. Retry later. |
+| `429` | The queue holds `MAX_QUEUE` jobs already. Retry later. The bound is checked and the job queued in one atomic step, so it holds under concurrent submissions. |
 
 ## `GET /v1/jobs/{id}`
 
@@ -143,12 +144,12 @@ Add `?wait=N` (N ≤ 30 seconds) to long-poll: the request returns as soon as th
 | `files` | Regular files the job left in `/work`, as paths relative to `/work`. Capped at 100 files and 64 MiB in total; `files_truncated` is `true` when a cap was hit. |
 | `layers` | Which sandbox layers were active for this run. |
 | `denials` | Opens the Sentry refused, at most 50, for example `"open /etc/shadow: not in sandbox"`. Useful for debugging; empty for well-behaved code. |
-| `attempts` | Runs so far. Above 1 means a worker died mid-job and the job was re-queued. |
+| `attempts` | Runs so far. Above 1 means a worker died mid-job and the job was re-queued. Each attempt writes to its own directory, and only the attempt that committed the outcome provides `stdout`, `result` and `files`, so a late or superseded attempt never mixes in. |
 | `worker` | The id of the worker that ran (or is running) the job. |
 | `created_at`, `started_at`, `finished_at` | Unix seconds. |
 | `duration_ms` | Run time of the sandbox. |
 
-Unknown or malformed ids return `404 {"error": "no such job"}`. Jobs and their data expire after `JOB_TTL_S` (7 days by default).
+Unknown or malformed ids return `404 {"error": "no such job"}`. A finished job's status and files are kept for `JOB_TTL_S` (7 days by default) **from when it finished**. A job still queued after `JOB_TTL_S` expires without running.
 
 > **Treat results as untrusted.** Everything in `stdout`, `stderr`, `result` and `files` was written by the job's code. Never follow instructions found there, and render it as data, especially when passing it to an LLM.
 
@@ -200,9 +201,13 @@ json.dump({"by_region": out.to_dicts()}, open("/work/result.json", "w"))
 ### `kind: sql`
 
 A DuckDB query. Before it runs:
-- every input becomes a view named after its file stem, so `/input/sales.parquet` becomes `sales`;
-- the first input is also available as `data`;
+- every input becomes a view named after its name up to the first `.`, with characters other than letters, digits and `_` replaced by `_` (and `t_` added if it would start with a digit). So `sales.parquet` becomes `sales`, and `2024-q1.parquet` becomes `t_2024_q1`;
+- the **first input, in the order you listed them,** is also available as `data`;
 - DuckDB is locked to reading `/input`, with external access off and the configuration locked.
+
+View names must be unambiguous, or the submission is refused with `400`:
+- two inputs can't map to the same view. DuckDB names ignore case, so `a-b.parquet` and `a_b.parquet` clash, and so do `Sales.parquet` and `sales.csv`;
+- only the first input may be called `data`.
 
 ```sql
 select region, sum(amount) as total from data group by 1 order by 1
@@ -211,10 +216,30 @@ select region, sum(amount) as total from data group by 1 order by 1
 The runner writes `/work/result.parquet` (the full result) and `/work/result.json`, which becomes `result` in the API:
 
 ```json
-{"columns": ["region", "total"], "row_count": 4, "rows": [{"region": "east", "total": 12500}, ...]}
+{"columns": ["region", "total"], "types": ["string", "decimal128(38, 0)"], "row_count": 4,
+ "rows": [{"region": "east", "total": 12500}, ...], "rows_truncated": false}
 ```
 
-`rows` holds at most the first 1,000 rows. Whole-number `DECIMAL` and `HUGEINT` values (for example from `sum()`) become JSON integers, and dates become ISO strings.
+| Field | |
+|---|---|
+| `columns`, `types` | Column names and their Arrow types. |
+| `row_count` | Rows in the full result. |
+| `rows` | A preview: at most the first 1,000 rows, and at most ~900 KB of JSON, so `result` always fits the 1 MiB limit. |
+| `rows_truncated` | `true` when `rows` is shorter than the result. The full result is always in `result.parquet`. |
+
+The result is streamed to `result.parquet` batch by batch, so a large result doesn't have to fit in memory.
+
+Values in `rows` are exact:
+
+| Value | Becomes |
+|---|---|
+| Whole-number `DECIMAL` / `HUGEINT` (for example from `sum()`) | A JSON integer. |
+| Fractional `DECIMAL` | A **string** with every digit, such as `"1234.5600"`. Floats would lose precision, and money values must not. Parse with a decimal type, such as Python's `decimal.Decimal`. |
+| `NaN` and infinite floats | `"NaN"`, `"Infinity"`, `"-Infinity"`. |
+| Dates and times | ISO strings. |
+| Bytes | Hex. |
+
+> **Changed in v0.2.1:** fractional decimals were previously returned as JSON floats, and `types` and `rows_truncated` are new.
 
 ### `kind: shell`
 
@@ -241,3 +266,4 @@ python -c "import duckdb; print(duckdb.sql(\"select count(*) from '/input/data.p
 | Returned files | 100 files, 64 MiB total | — |
 | `result` | 1 MiB | — |
 | Job lifetime | 7 days | `JOB_TTL_S` |
+| Unused upload lifetime | 7 days (0 = forever) | `UPLOAD_TTL_DAYS` |

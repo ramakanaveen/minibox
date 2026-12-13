@@ -146,6 +146,7 @@ curl -s -H "Authorization: Bearer $KEY" "localhost:8080/v1/jobs/$JOB?wait=30"
 | `DEFAULT_TIMEOUT_S` / `MAX_TIMEOUT_S` | 60 / 300 | Job time limits. |
 | `MAX_ATTEMPTS` | 3 | Re-queues after worker crashes. |
 | `JOB_TTL_S` | 604800 | Job data and status expire after this. |
+| `UPLOAD_TTL_DAYS` | 7 | Delete uploads not used for this many days. Uploading the same file again or running a job on it counts as use. `0` keeps uploads forever. |
 | `WORKER_SLOTS` | 1 | Sandboxes per worker. Keep 1 so the container's limits are the job's limits. |
 | `SANDBOX_WORK_MB` / `SANDBOX_TMP_MB` / `SANDBOX_MEM_MB` / `SANDBOX_NPROC` | 512 / 256 / (none) / 256 | Per-job sandbox limits. |
 | `SHARE_ROOT` | (none) | Read-only NAS mount for `share_path` inputs. |
@@ -195,7 +196,8 @@ CI (`.github/workflows/test.yml`) runs `dev/test.sh` on x86_64 and arm64 Ubuntu 
 Tests:
 - `crates/sandbox/tests/escape.rs`: hostile code. Each attack goal runs under every layer configuration.
 - `crates/sandbox/tests/functional.rs`: real jobs over real Parquet files.
-- `crates/service/tests/service.rs`: API + Redis + workers + sandboxes.
+- `crates/service/tests/service.rs`: API + Redis + workers + sandboxes, including queue races, crash recovery and retention.
+- `runtime/tests/`: the SQL runner (pytest, run with `uv`).
 
 To grow the allow-list, run the workload with `minibox run --learn` and add the missing calls to `crates/sandbox/src/seccomp/table.rs`. Then regenerate `deploy/worker-seccomp.json`.
 

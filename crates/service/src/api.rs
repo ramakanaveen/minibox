@@ -9,7 +9,7 @@
 //! ```
 //! Every /v1 route needs `Authorization: Bearer <key>` when API_KEYS is set.
 
-use crate::model::{valid_job_id, JobSpec, JobState, SubmitRequest};
+use crate::model::{valid_job_id, InputSpec, JobSpec, JobState, SubmitRequest};
 use crate::queue::{now, Queue};
 use crate::sandbox::Report;
 use crate::settings::Settings;
@@ -99,13 +99,39 @@ async fn upload(State(st): State<Arc<AppState>>, body: Body) -> ApiResult<(Statu
 async fn submit(State(st): State<Arc<AppState>>, body: axum::body::Bytes) -> ApiResult<(StatusCode, Json<Value>)> {
     let req: SubmitRequest = serde_json::from_slice(&body).map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid request: {e}")))?;
     let (inputs, timeout_s) = crate::model::validate(&req, &st.settings, |id| st.store.file_exists(id)).map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
-    let depth = st.queue.depth().await.map_err(internal)?;
-    if depth >= st.settings.max_queue {
-        return Err(err(StatusCode::TOO_MANY_REQUESTS, "the queue is full, retry later"));
-    }
     let spec = JobSpec { id: uuid::Uuid::new_v4().to_string(), kind: req.kind, inputs, timeout_s, created_at: now() };
+    let file_ids: Vec<String> = spec
+        .inputs
+        .iter()
+        .filter_map(|i| match i {
+            InputSpec::File { file_id, .. } => Some(file_id.clone()),
+            InputSpec::Share { .. } => None,
+        })
+        .collect();
     st.store.create_job(&spec, &req.code).await.map_err(internal)?;
-    st.queue.enqueue(&spec.id, spec.kind.as_str()).await.map_err(internal)?;
+    // Pin the uploads (re-checking they exist under their lock), so they can't
+    // expire between now and the end of the job. This also marks them used.
+    match st.store.pin_inputs(&spec.id, &file_ids).await {
+        Ok(Ok(())) => {}
+        Ok(Err(missing)) => {
+            st.store.remove_job(&spec.id).await;
+            return Err(err(StatusCode::BAD_REQUEST, format!("unknown file_id {missing}")));
+        }
+        Err(e) => {
+            st.store.remove_job(&spec.id).await;
+            return Err(internal(e));
+        }
+    }
+    // The queue bound is checked and the job queued in one atomic step.
+    let queued = st.queue.enqueue(&spec.id, spec.kind.as_str(), st.settings.max_queue).await;
+    if !matches!(queued, Ok(true)) {
+        st.store.unpin_inputs(&spec.id, &file_ids).await;
+        st.store.remove_job(&spec.id).await;
+        return Err(match queued {
+            Ok(_) => err(StatusCode::TOO_MANY_REQUESTS, "the queue is full, retry later"),
+            Err(e) => internal(e),
+        });
+    }
     Ok((StatusCode::ACCEPTED, Json(json!({ "job_id": spec.id, "status": "queued" }))))
 }
 
@@ -131,13 +157,17 @@ async fn job_status(State(st): State<Arc<AppState>>, Path(id): Path<String>, Que
     let mut out = json!({ "job_id": id });
     for (k, v) in &fields {
         out[k] = match k.as_str() {
+            "attempt" | "run" => continue, // internal: which attempt's files are the result
             "created_at" | "started_at" | "finished_at" | "attempts" | "exit_code" | "duration_ms" => v.parse::<i64>().map(Value::from).unwrap_or(Value::Null),
             _ => Value::from(v.as_str()),
         };
     }
     let terminal = fields.get("status").and_then(|s| JobState::parse(s)).is_some_and(|s| s.is_terminal());
     if terminal {
-        let dir = st.store.job_dir(&id).expect("valid id");
+        // Only the committed attempt's files are the result.
+        let Some(dir) = st.store.run_dir(&id, fields.get("run").map(String::as_str)) else {
+            return Ok(Json(out));
+        };
         if let Ok(raw) = tokio::fs::read(dir.join("report.json")).await {
             if let Ok(r) = serde_json::from_slice::<Report>(&raw) {
                 out["stdout"] = r.stdout.into();
@@ -163,7 +193,11 @@ async fn job_status(State(st): State<Arc<AppState>>, Path(id): Path<String>, Que
 }
 
 async fn job_file(State(st): State<Arc<AppState>>, Path((id, path)): Path<(String, String)>) -> ApiResult<Response> {
-    let p = st.store.output_path(&id, &path).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such file"))?;
+    if !valid_job_id(&id) {
+        return Err(err(StatusCode::NOT_FOUND, "no such file"));
+    }
+    let fields = st.queue.get(&id).await.map_err(internal)?.ok_or_else(|| err(StatusCode::NOT_FOUND, "no such file"))?;
+    let p = st.store.output_path(&id, fields.get("run").map(String::as_str), &path).ok_or_else(|| err(StatusCode::NOT_FOUND, "no such file"))?;
     // Outputs are regular files written by the copy-out; refuse anything else.
     let meta = tokio::fs::symlink_metadata(&p).await.map_err(|_| err(StatusCode::NOT_FOUND, "no such file"))?;
     if !meta.is_file() {

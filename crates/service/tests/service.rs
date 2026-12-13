@@ -308,3 +308,228 @@ async fn share_inputs() {
     assert!(v["error"].as_str().unwrap().contains("escapes"), "{v}");
     std::fs::remove_dir_all(share).ok();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uploads_in_use_do_not_expire() {
+    let e = env_with(false, |_| {}).await;
+    let src = e.dir.join("src");
+    let used = e.upload(&parquet(&src, "used.parquet", 100)).await;
+    let unused = e.upload(&parquet(&src, "unused.parquet", 200)).await;
+    let store = Store::new(e.dir.clone());
+    let ten_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86400);
+    for id in [&used, &unused] {
+        std::fs::File::open(store.file_path(id).unwrap()).unwrap().set_modified(ten_days_ago).unwrap();
+    }
+    // Submitting a job that reads an upload counts as using it.
+    let (s, _) = e.submit(json!({ "kind": "sql", "code": "select 1", "inputs": [{ "file_id": used }] })).await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+
+    let removed = store.sweep(std::time::Duration::from_secs(86400), e.settings.upload_ttl()).await;
+    assert_eq!(removed, 1);
+    assert!(store.file_exists(&used), "just used: kept");
+    assert!(!store.file_exists(&unused), "unused for 10 days with UPLOAD_TTL_DAYS=7: deleted");
+    // A job on a deleted upload is refused up front.
+    let (s, v) = e.submit(json!({ "kind": "sql", "code": "select 1", "inputs": [{ "file_id": unused }] })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("unknown file_id"), "{v}");
+}
+
+// ---- review fixes: SQL inputs, queue atomicity, worker lifecycle ---------------
+
+use boxd::queue::{Complete, Start};
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sql_data_is_the_first_input_and_numbers_are_exact() {
+    let e = env().await;
+    let src = e.dir.join("src");
+    let sales = e.upload(&parquet(&src, "sales.parquet", 400)).await;
+    let customers = e.upload(&parquet(&src, "customers.parquet", 1000)).await;
+    let v = e
+        .run(json!({ "kind": "sql", "code": "select count(*) as n, 1234567890123.4567::DECIMAL(38,4) as money from data",
+                     "inputs": [{ "file_id": sales, "name": "sales.parquet" }, { "file_id": customers, "name": "customers.parquet" }] }))
+        .await;
+    assert_eq!(v["status"], "succeeded", "{v}");
+    assert_eq!(v["result"]["rows"][0]["n"], 400, "`data` is the first input (sales), not the alphabetically first: {v}");
+    assert_eq!(v["result"]["rows"][0]["money"], "1234567890123.4567", "fractional decimals keep every digit");
+    let (s, v) = e
+        .submit(json!({ "kind": "sql", "code": "select 1", "inputs": [{ "file_id": sales, "name": "a-b.parquet" }, { "file_id": customers, "name": "a_b.parquet" }] }))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(v["error"].as_str().unwrap().contains("both be the SQL view"), "{v}");
+}
+
+async fn queued_job(e: &Env) -> String {
+    let (s, v) = e.submit(json!({ "kind": "shell", "code": "true" })).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    v["job_id"].as_str().unwrap().to_string()
+}
+
+async fn mark_dead(e: &Env, worker: &str) {
+    let mut c = e.queue.blocking_conn().await.unwrap();
+    let _: () = redis::cmd("SADD").arg(format!("{}:workers", e.settings.prefix)).arg(worker).query_async(&mut c).await.unwrap();
+    let _: () = redis::cmd("DEL").arg(format!("{}:worker:{worker}", e.settings.prefix)).query_async(&mut c).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reaper_never_replays_a_finished_job() {
+    let e = env_with(false, |_| {}).await;
+    let id = queued_job(&e).await;
+    let mut conn = e.queue.blocking_conn().await.unwrap();
+    e.queue.claim(&mut conn, "w1", std::time::Duration::from_secs(1)).await.unwrap();
+    assert_eq!(e.queue.start(&id, "w1", "a".repeat(32).as_str()).await.unwrap(), Start::Run { attempts: 1 });
+    // The outcome is committed, then the worker "dies" with the id still in its list
+    // (the old code's crash window between writing the status and acknowledging).
+    assert_eq!(e.queue.complete(&id, "w1", &"a".repeat(32), &[("status", "succeeded".into())]).await.unwrap(), Complete::Committed);
+    let _: () = redis::cmd("LPUSH").arg(e.queue.processing_key("w1")).arg(&id).query_async(&mut conn).await.unwrap();
+    mark_dead(&e, "w1").await;
+    assert!(e.queue.reap(3).await.unwrap().is_empty(), "a finished job is not re-queued");
+    assert_eq!(e.queue.depth().await.unwrap(), 0);
+    assert_eq!(e.queue.get(&id).await.unwrap().unwrap()["status"], "succeeded", "and its status is not reset to queued");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reaper_never_exposes_an_exhausted_job_to_workers() {
+    let e = env_with(false, |s| s.max_queue = 1000).await;
+    let mut conn = e.queue.blocking_conn().await.unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..50 {
+        let id = queued_job(&e).await;
+        e.queue.claim(&mut conn, "dead", std::time::Duration::from_secs(1)).await.unwrap();
+        e.queue.set(&id, &[("attempts", "3".into())]).await.unwrap();
+        ids.push(id);
+    }
+    mark_dead(&e, "dead").await;
+    // A competing worker claims as fast as it can while the reaper runs.
+    let q = e.queue.clone();
+    let claimer = tokio::spawn(async move {
+        let mut c = q.blocking_conn().await.unwrap();
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            if let Some(id) = q.claim(&mut c, "rival", std::time::Duration::from_millis(10)).await.unwrap() {
+                got.push(id);
+            }
+        }
+        got
+    });
+    assert!(e.queue.reap(3).await.unwrap().is_empty());
+    let got = claimer.await.unwrap();
+    assert!(got.is_empty(), "jobs out of attempts must never reach a worker: {got:?}");
+    for id in ids {
+        assert_eq!(e.queue.get(&id).await.unwrap().unwrap()["status"], "error");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_superseded_attempt_cannot_overwrite_the_result() {
+    let e = env_with(false, |_| {}).await;
+    let id = queued_job(&e).await;
+    let (a, b) = ("a".repeat(32), "b".repeat(32));
+    let mut conn = e.queue.blocking_conn().await.unwrap();
+    e.queue.claim(&mut conn, "slow", std::time::Duration::from_secs(1)).await.unwrap();
+    assert_eq!(e.queue.start(&id, "slow", &a).await.unwrap(), Start::Run { attempts: 1 });
+    // "slow" misses its heartbeats; its job goes to "fast", which starts attempt b.
+    mark_dead(&e, "slow").await;
+    assert_eq!(e.queue.reap(3).await.unwrap(), vec![id.clone()]);
+    e.queue.claim(&mut conn, "fast", std::time::Duration::from_secs(1)).await.unwrap();
+    assert_eq!(e.queue.start(&id, "fast", &b).await.unwrap(), Start::Run { attempts: 2 });
+    // "slow" was alive after all and returns late: its outcome is refused.
+    assert_eq!(e.queue.complete(&id, "slow", &a, &[("status", "failed".into())]).await.unwrap(), Complete::Stale);
+    assert_eq!(e.queue.get(&id).await.unwrap().unwrap()["status"], "running");
+    assert_eq!(e.queue.complete(&id, "fast", &b, &[("status", "succeeded".into())]).await.unwrap(), Complete::Committed);
+    let h = e.queue.get(&id).await.unwrap().unwrap();
+    assert_eq!((h["status"].as_str(), h["run"].as_str()), ("succeeded", b.as_str()), "the result is attempt b's");
+    // And a late duplicate of the winner can't commit twice.
+    assert_eq!(e.queue.complete(&id, "fast", &b, &[("status", "failed".into())]).await.unwrap(), Complete::Stale);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn queue_bound_holds_under_concurrent_submissions() {
+    let e = Arc::new(env_with(false, |s| s.max_queue = 1).await);
+    let mut tasks = Vec::new();
+    for _ in 0..20 {
+        let e = e.clone();
+        tasks.push(tokio::spawn(async move { e.submit(json!({ "kind": "shell", "code": "true" })).await.0 }));
+    }
+    let mut codes = Vec::new();
+    for t in tasks {
+        codes.push(t.await.unwrap());
+    }
+    assert_eq!(codes.iter().filter(|c| **c == StatusCode::ACCEPTED).count(), 1, "{codes:?}");
+    assert_eq!(codes.iter().filter(|c| **c == StatusCode::TOO_MANY_REQUESTS).count(), 19);
+    assert_eq!(e.queue.depth().await.unwrap(), 1);
+    assert_eq!(std::fs::read_dir(e.dir.join("jobs")).unwrap().count(), 1, "refused jobs leave no files");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn job_retention_counts_from_completion() {
+    let e = env_with(false, |s| s.job_ttl_s = 2).await;
+    let mut conn = e.queue.blocking_conn().await.unwrap();
+    let ttl = |id: String| {
+        let q = e.queue.clone();
+        async move {
+            let mut c = q.blocking_conn().await.unwrap();
+            redis::cmd("TTL").arg(q.job_key(&id)).query_async::<i64>(&mut c).await.unwrap()
+        }
+    };
+    // Queued too long: it expires, and nothing brings it back.
+    let stale = queued_job(&e).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    e.queue.claim(&mut conn, "w", std::time::Duration::from_secs(1)).await.unwrap();
+    assert_eq!(e.queue.start(&stale, "w", &"c".repeat(32)).await.unwrap(), Start::Gone);
+    assert!(!e.queue.set(&stale, &[("status", "error".into())]).await.unwrap());
+    assert!(e.queue.get(&stale).await.unwrap().is_none(), "an expired job is never recreated (without a TTL)");
+    // Finished after waiting: kept for the full TTL from completion.
+    let id = queued_job(&e).await;
+    e.queue.claim(&mut conn, "w", std::time::Duration::from_secs(1)).await.unwrap();
+    e.queue.start(&id, "w", &"d".repeat(32)).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    e.queue.complete(&id, "w", &"d".repeat(32), &[("status", "succeeded".into())]).await.unwrap();
+    assert_eq!(ttl(id.clone()).await, 2, "the TTL restarts when the result exists");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn graceful_shutdown_keeps_the_heartbeat_until_jobs_finish() {
+    let e = env_with(false, |_| {}).await;
+    let (_, v) = e.submit(json!({ "kind": "shell", "code": "sleep 3; echo done" })).await;
+    let id = v["job_id"].as_str().unwrap().to_string();
+    let w = Arc::new(Worker::new(e.settings.clone()).await.unwrap());
+    let beat = format!("{}:worker:{}", e.settings.prefix, w.id);
+    let (tx, rx) = watch::channel(false);
+    let run = tokio::spawn(w.clone().run(rx));
+    for _ in 0..50 {
+        if e.queue.get(&id).await.unwrap().unwrap()["status"] == "running" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    tx.send(true).unwrap(); // SIGTERM while the job runs
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let mut c = e.queue.blocking_conn().await.unwrap();
+    let alive: bool = redis::cmd("EXISTS").arg(&beat).query_async(&mut c).await.unwrap();
+    assert!(alive, "still heartbeating while finishing its job, so the reaper leaves it alone");
+    run.await.unwrap().unwrap();
+    let v = e.wait(&id).await;
+    assert_eq!((v["status"].as_str(), v["attempts"].as_i64(), v["stdout"].as_str()), (Some("succeeded"), Some(1), Some("done\n")), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accepted_inputs_survive_a_long_queue_wait() {
+    let e = env_with(false, |_| {}).await;
+    let fid = e.upload(&parquet(&e.dir.join("src"), "q.parquet", 100)).await;
+    let (_, v) = e.submit(json!({ "kind": "sql", "code": "select count(*) as n from data", "inputs": [{ "file_id": fid }] })).await;
+    let id = v["job_id"].as_str().unwrap().to_string();
+    let store = Store::new(e.dir.clone());
+    let month_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86400);
+    std::fs::File::open(store.file_path(&fid).unwrap()).unwrap().set_modified(month_ago).unwrap();
+    assert_eq!(store.sweep(std::time::Duration::from_secs(86400), e.settings.upload_ttl()).await, 0);
+    assert!(store.file_exists(&fid), "pinned by the queued job");
+    // The job runs, finishes, releases its pin; the upload can then expire normally.
+    let w = Arc::new(Worker::new(e.settings.clone()).await.unwrap());
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(w.run(rx));
+    let v = e.wait(&id).await;
+    let _ = tx.send(true);
+    assert_eq!(v["result"]["rows"][0]["n"], 100, "{v}");
+    std::fs::File::open(store.file_path(&fid).unwrap()).unwrap().set_modified(month_ago).unwrap();
+    assert_eq!(store.sweep(std::time::Duration::from_secs(86400), e.settings.upload_ttl()).await, 1);
+}

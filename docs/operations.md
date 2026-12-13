@@ -101,17 +101,28 @@ Before you apply them:
 
 ```
 DATA_DIR/
-  files/<sha256>.parquet     uploaded inputs (content-addressed)
+  files/<sha256>.parquet     uploaded inputs (content-addressed); mtime = last use
+  pins/<sha256>/<job-id>     unfinished jobs using an upload: it can't be deleted
+  locks/<xx>.lock            flock()s serialising upload publish / pin / delete
   tmp/                       uploads in progress
   jobs/<job-id>/
     spec.json                validated job
-    main.py | query.sql | script.sh
-    report.json              minibox's report
-    out/                     files the job left in /work
+    job/main.py | query.sql | script.sh
+    runs/<attempt>/          one directory per attempt; the committed one is the result
+      report.json            minibox's report
+      out/                   files the job left in /work
 ```
 
-- **Expiry:** job directories and stale temporary uploads are deleted after `JOB_TTL_S` (default 7 days) by an hourly sweep. The Redis job hashes expire at the same time.
-- **Uploads are not expired automatically.** Files in `files/` are kept so later jobs can reuse them. Delete old ones yourself, for example with a nightly `find DATA_DIR/files -name '*.parquet' -atime +30 -delete`. If a job references a deleted file, it fails with status `error`.
+**Locks need `flock` support:**
+- Publishing an upload, pinning it for a job and deleting it each take an advisory `flock` on `locks/<xx>.lock`, so the sweep can never delete a file that a job was just accepted with or that was just uploaded again.
+- This works across all processes on a host. If `DATA_DIR` is a network filesystem shared by several hosts, it must support `flock`. NFSv4 and most cloud file services (EFS, Filestore, Azure Files NFS) do; NFSv3 without `lockd` doesn't.
+
+An hourly sweep, run by one worker at a time, deletes expired data:
+- **Job directories** older than `JOB_TTL_S` (default 7 days) **since the job finished**, and stale temporary uploads. The Redis job hashes expire at the same time. A job still queued after `JOB_TTL_S` expires without running.
+- **Uploads not used for `UPLOAD_TTL_DAYS`** (default 7). "Used" means uploaded again, or read by a submitted or running job: each use resets the file's modification time, which is its clock. A file people keep querying is never deleted; one nobody has touched for N days is. Set `UPLOAD_TTL_DAYS=0` to keep uploads forever.
+- **Never an upload pinned by an unfinished job,** however long it has waited. Pins are released when the job's outcome is committed; pins of jobs whose directory no longer exists are ignored.
+
+Deletion happens within about an hour of the deadline. After an upload is deleted, jobs naming it are refused with `400 unknown file_id`. Clients can upload the file again, which gives back the same `file_id`.
 
 ## Security checklist
 
@@ -128,7 +139,7 @@ DATA_DIR/
 ## Monitoring
 
 - **Health:** `GET /healthz` returns `{"ok":true,"queued":N}`, or `503` if Redis is down. Use it for readiness probes and for alerting on a growing queue.
-- **Logs:** `RUST_LOG=info` (or `debug`). Workers log start-up layer checks, each job's outcome, requeues by the reaper, and sweeps.
+- **Logs:** `RUST_LOG=info` (or `debug`). Workers log start-up layer checks, each job's outcome, requeues by the reaper, and sweeps (`expired job data and unused uploads deleted`).
 - **Worker liveness:**
   - `SMEMBERS mb:workers` lists every worker id seen;
   - `EXISTS mb:worker:<id>` shows whether that worker is alive;
@@ -147,7 +158,10 @@ DATA_DIR/
 | `clone: Operation not permitted` or `EPERM` writing `uid_map` | Unprivileged user namespaces are disabled (Ubuntu's AppArmor sysctl, or `user.max_user_namespaces=0`). | Set the sysctls in the table above. |
 | `mount: Permission denied` in a container | Docker's AppArmor or seccomp profile. | Run workers with `apparmor=unconfined` and `seccomp=worker-seccomp.json`. |
 | `proc: false` in the layers | Mounting `/proc` isn't allowed in this container. | Expected, and the safer default. The job only needs `/proc` if you pass `--proc`. |
-| Job `error` naming an input path, with "No such file or directory" | The upload was deleted, or the API and worker don't share `DATA_DIR`. | Check both mount the same volume. |
+| Job `error` naming an input path, with "No such file or directory" | The API and worker don't share `DATA_DIR`. | Check both mount the same volume. |
+| `400 … would both be the SQL view …` or `… reserved for the first input` | Two SQL inputs map to the same DuckDB view, or a later input is named `data`. | Give the inputs distinct `name`s. |
+| Logs show `attempt superseded; outcome discarded` | A worker missed heartbeats (overloaded or paused), its job was re-queued, and another attempt now owns it. | Harmless: only one attempt's outcome is kept. If frequent, the worker is starved of CPU. |
+| `400 unknown file_id` for a file uploaded earlier | It wasn't used for `UPLOAD_TTL_DAYS` and was deleted. | Upload it again (same bytes, same `file_id`), or raise `UPLOAD_TTL_DAYS`. |
 | Job `failed`, `stderr` shows `ENOSYS` / "Function not implemented" | The code needs a syscall that isn't on the allow-list. | See [CONTRIBUTING.md](../CONTRIBUTING.md#extending-the-syscall-allow-list). |
 | Job `failed` with `EACCES` and entries in `denials` | The code tried to open something outside the sandbox, or to write outside `/work` and `/tmp`. | Usually expected. Have the code write to `/work`. |
 | Job `timeout` | The code was too slow for `timeout_s`. | Raise `timeout_s` (up to `MAX_TIMEOUT_S`), or ask for more efficient code. |
@@ -155,5 +169,6 @@ DATA_DIR/
 
 ## Upgrading
 
-- **Workers drain gracefully:** on `SIGTERM` they stop claiming jobs and finish the ones they're running (within the grace period). Jobs killed harder than that are re-queued by the reaper, so rolling restarts lose no work.
+- **Workers drain gracefully:** on `SIGTERM` they stop claiming jobs, finish the ones they're running (within the grace period) and keep heartbeating until they're done. Jobs killed harder than that are re-queued by the reaper, so rolling restarts lose no work.
+- **Upgrading to v0.2.1** (per-attempt result directories and atomic queue scripts): upgrade the **API first**, then the workers. The new API still reads results that old workers wrote in the old layout, but the old API can't find results that new workers write. Jobs submitted before the upgrade run normally.
 - **Allow-list changes:** if you change the seccomp allow-list, regenerate `deploy/worker-seccomp.json` (`minibox docker-seccomp`) and roll it out to nodes **before** the new image.

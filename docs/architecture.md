@@ -49,45 +49,66 @@ The queue is a "reliable queue" built from Redis lists. With `REDIS_PREFIX=mb` t
 |---|---|---|
 | `mb:q:pending` | list | Job ids waiting for a worker. |
 | `mb:q:proc:<worker>` | list | Jobs a worker has claimed and not yet finished. |
-| `mb:job:<id>` | hash | Status and metadata. Expires after `JOB_TTL_S`. |
+| `mb:job:<id>` | hash | Status and metadata, including `attempt` (the current attempt's token) and `run` (the token of the attempt whose outcome was committed). |
 | `mb:worker:<worker>` | string with TTL | Heartbeat, refreshed every 5 s, expires after 20 s. |
 | `mb:workers` | set | Every worker id seen. |
 | `mb:lock:reaper`, `mb:lock:sweep` | string with TTL | So only one worker at a time runs the reaper or the sweep. |
 
-How a job moves through these keys:
+**Every state change is a single Lua script** (`queue.rs`), so it's atomic: it either happens completely or not at all, even if a process or connection dies in the middle.
 
-1. **Submit:** a single atomic pipeline does `HSET job:<id> status=queued …`, `EXPIRE`, then `LPUSH q:pending <id>`.
-2. **Claim:** `BLMOVE q:pending q:proc:<worker> RIGHT LEFT`. This is atomic, so a job is always in exactly one list and can't be lost between "taken off the queue" and "being worked on".
-3. **Finish:** the worker writes the outcome to the hash, then runs `LREM q:proc:<worker> <id>`.
-4. **Crash recovery:**
-   - Every 10 s, one worker (holding `lock:reaper`) checks every id in `workers`.
-   - If a worker's heartbeat key has expired, each job in its processing list is moved back to `q:pending`.
-   - A job that has already been attempted `MAX_ATTEMPTS` times is instead marked `error` ("worker died N times"). This way a job that crashes workers can't take down the whole fleet.
-5. **Clean-up:** once an hour, one worker (holding `lock:sweep`) deletes job directories and temporary uploads older than `JOB_TTL_S`.
+| Step | What happens |
+|---|---|
+| **Submit** (`enqueue`) | If `q:pending` already holds `MAX_QUEUE` jobs, refuse (HTTP 429). Otherwise create the hash (`status=queued`), set its expiry, and push the id. Checking and queueing in one step means concurrent submissions can't overshoot the bound. |
+| **Claim** | `BLMOVE q:pending q:proc:<worker> RIGHT LEFT`. A job is always in exactly one list. |
+| **Start** (`start`) | The worker makes a random attempt token. The script skips jobs that already finished (removing them from the worker's list) and jobs whose hash expired; otherwise it increments `attempts` and records `status=running`, `worker` and `attempt=<token>`. |
+| **Finish** (`complete`) | Commits the outcome **only if** `attempt` still equals the caller's token and the job isn't already finished. It also sets `run=<token>` and removes the id from the worker's list, in the same step. A superseded attempt gets `stale` and its outcome is discarded. |
+| **Crash recovery** (`reap`) | Every 10 s, one worker (holding `lock:reaper`) runs the script for each known worker. Inside the script it re-checks that the worker's heartbeat really has expired, then, for each job in that worker's list: drops it if finished or expired; marks it `error` ("worker died N times") if it has used `MAX_ATTEMPTS`; otherwise sets `status=queued` and pushes it to the front of the queue. No other worker can see a job until this decision is made. |
+| **Clean-up** | Once an hour, one worker (holding `lock:sweep`) deletes job directories and temporary uploads older than `JOB_TTL_S`, and uploads not used for `UPLOAD_TTL_DAYS` that no unfinished job has pinned (see [operations.md](operations.md#storage)). |
+
+**Execution is at least once.** If a worker dies before committing, the job runs again; if it was only slow (a missed heartbeat), both attempts may run, but only one can commit. Each attempt writes its report and outputs to its own `jobs/<id>/runs/<token>/` directory, and the API serves only the `run` that committed, so results never mix attempts.
+
+**Retention:**
+- A job hash expires `JOB_TTL_S` after it was queued, which is also the longest a job may wait.
+- The expiry restarts when the job starts, and again when it finishes, so results are kept `JOB_TTL_S` from completion.
+- The job directory's modification time is reset at completion too, for the file sweep.
+- No script recreates an expired hash.
 
 If a worker is killed mid-job, the job runs again on another worker roughly 20–30 s later: the heartbeat TTL plus the reaper interval. `deploy/e2e.sh` tests exactly this.
 
+### Inside a worker
+
+A worker process runs three kinds of task:
+- **Slots** (`WORKER_SLOTS`): claim → start → run the sandbox → complete. Each slot is supervised: if it returns an error or panics, it's restarted with exponential backoff (1 s up to 30 s). Redis calls for start and complete are retried with backoff, so a brief Redis outage delays a job instead of killing the slot.
+- **Heartbeat**: its own task, so a slow clean-up can never delay it. On `SIGTERM` the slots stop claiming and finish their current jobs, and the heartbeat keeps going **until they're done**. Otherwise the reaper would decide the worker was dead and hand its running job to another worker.
+- **Chores**: the reaper and the hourly sweep (supervised as well).
+
 ## A job's life
 
-1. **Upload:** `POST /v1/files` streams the body into `DATA_DIR/tmp/` while hashing it. The API checks for the Parquet magic (`PAR1`) at both ends, then renames the file to `files/<sha256>.parquet`. If that name already exists, the new copy is dropped.
-2. **Submit:** `POST /v1/jobs` validates the request (see [api.md](api.md)), writes `jobs/<id>/spec.json` and `jobs/<id>/main.py` (or `query.sql` / `script.sh`), and enqueues the job.
+1. **Upload:** `POST /v1/files` streams the body into `DATA_DIR/tmp/` while hashing it. The API checks for the Parquet magic (`PAR1`) at both ends, then renames the file to `files/<sha256>.parquet`. If that name already exists, the new copy is dropped and the existing file's last-use time is reset.
+2. **Submit:** `POST /v1/jobs`:
+   - validates the request (see [api.md](api.md));
+   - writes `jobs/<id>/spec.json` and `jobs/<id>/job/main.py` (or `query.sql` / `script.sh`);
+   - pins the uploads it reads (`pins/<file_id>/<job_id>`, under the upload's lock, re-checking that it exists), so they can't expire before the job finishes;
+   - enqueues the job.
+
+   If the queue is full or an upload has vanished, it undoes all of this and refuses the job.
 3. **Run:** the worker:
-   - claims the job, increments `attempts`, and sets `status=running`;
-   - empties `jobs/<id>/out/`;
+   - claims the job and starts an attempt with a fresh token (see [The queue](#the-queue));
+   - creates `jobs/<id>/runs/<token>/`;
    - runs:
 
      ```
      minibox run --json --timeout T --work-mb … --tmp-mb … --nproc … \
          --input data.parquet=DATA_DIR/files/<sha>.parquet \
          --share-root SHARE_ROOT --share name=REL \
-         --job main.py=DATA_DIR/jobs/<id>/main.py \
-         --out DATA_DIR/jobs/<id>/out \
+         --job main.py=DATA_DIR/jobs/<id>/job/main.py \
+         --out DATA_DIR/jobs/<id>/runs/<token>/out \
          -- python -I -B /job/main.py
      ```
 
-     It uses an outer timeout of T + 60 s as a backstop.
-4. **Record:** the worker saves minibox's JSON report as `report.json` and maps the run's status to the job status: exited 0 → `succeeded`; non-zero exit or signal → `failed`; `timeout` → `timeout`; setup error → `error`. It then writes the final fields to Redis.
-5. **Read:** `GET /v1/jobs/{id}` merges the Redis hash with `report.json` and `out/result.json`.
+     It uses an outer timeout of T + 60 s as a backstop. For SQL jobs, the input names follow the command in submission order, so the runner knows which input is `data`.
+4. **Record:** the worker saves minibox's JSON report as `runs/<token>/report.json`. It maps the run's status to the job status: exited 0 → `succeeded`; non-zero exit or signal → `failed`; `timeout` → `timeout`; setup error → `error`. It then commits the outcome with `complete`. If that commits, it releases the job's upload pins; if the attempt was stale, it deletes its own run directory.
+5. **Read:** `GET /v1/jobs/{id}` merges the Redis hash with the committed run's `report.json` and `out/result.json`.
 
 ## Inside one sandbox
 

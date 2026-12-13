@@ -45,8 +45,8 @@ impl Report {
     }
 }
 
-/// Arguments for `minibox run` for this job.
-pub fn build_args(s: &Settings, store: &Store, spec: &JobSpec) -> Result<Vec<String>> {
+/// Arguments for `minibox run` for this job; `/work` is copied out to `out`.
+pub fn build_args(s: &Settings, store: &Store, spec: &JobSpec, out: &std::path::Path) -> Result<Vec<String>> {
     let dir = store.job_dir(&spec.id).context("bad job id")?;
     let mut a: Vec<String> = vec!["run".into(), "--json".into()];
     let mut push = |k: &str, v: String| {
@@ -60,7 +60,7 @@ pub fn build_args(s: &Settings, store: &Store, spec: &JobSpec) -> Result<Vec<Str
     if let Some(m) = s.mem_mb {
         push("--mem-mb", m.to_string());
     }
-    push("--out", dir.join("out").display().to_string());
+    push("--out", out.display().to_string());
     push("--job", format!("{}={}", spec.kind.code_file(), dir.join("job").join(spec.kind.code_file()).display()));
     if spec.inputs.iter().any(|i| matches!(i, InputSpec::Share { .. })) {
         let root = s.share_root.as_ref().context("job uses share inputs but SHARE_ROOT is not set on this worker")?;
@@ -77,6 +77,10 @@ pub fn build_args(s: &Settings, store: &Store, spec: &JobSpec) -> Result<Vec<Str
     }
     a.push("--".into());
     a.extend(spec.kind.command());
+    if spec.kind == crate::model::Kind::Sql {
+        // The runner needs the inputs in submission order: the first one is `data`.
+        a.extend(spec.inputs.iter().map(|i| i.name().to_string()));
+    }
     Ok(a)
 }
 
@@ -177,16 +181,23 @@ mod tests {
             timeout_s: 9,
             created_at: 0,
         };
-        let a = build_args(&s, &store, &spec).unwrap().join(" ");
+        let out = std::path::Path::new("/data/jobs/x/runs/r1/out");
+        let a = build_args(&s, &store, &spec, out).unwrap().join(" ");
         assert!(a.starts_with("run --json --timeout 9 "), "{a}");
+        assert!(a.contains("--out /data/jobs/x/runs/r1/out"), "{a}");
         assert!(a.contains(&format!("--input data.parquet=/data/files/{fid}.parquet")), "{a}");
         assert!(a.contains(&format!("--job query.sql=/data/jobs/{id}/job/query.sql")), "{a}");
-        assert!(a.ends_with("-- python -I -B /opt/runtime/sql_runner.py /job/query.sql"), "{a}");
+        assert!(a.ends_with("-- python -I -B /opt/runtime/sql_runner.py /job/query.sql data.parquet"), "{a}");
 
         spec.inputs.push(InputSpec::Share { path: "x/y.parquet".into(), name: "y.parquet".into() });
-        assert!(build_args(&s, &store, &spec).is_err(), "share input without SHARE_ROOT");
+        assert!(build_args(&s, &store, &spec, out).is_err(), "share input without SHARE_ROOT");
         s.share_root = Some("/nas".into());
-        let a = build_args(&s, &store, &spec).unwrap().join(" ");
+        let a = build_args(&s, &store, &spec, out).unwrap().join(" ");
         assert!(a.contains("--share-root /nas") && a.contains("--share y.parquet=x/y.parquet"), "{a}");
+        assert!(a.ends_with("/job/query.sql data.parquet y.parquet"), "SQL inputs are passed in submission order: {a}");
+
+        spec.kind = Kind::Python;
+        let a = build_args(&s, &store, &spec, out).unwrap().join(" ");
+        assert!(a.ends_with("-- python -I -B /job/main.py"), "only SQL jobs get input names: {a}");
     }
 }

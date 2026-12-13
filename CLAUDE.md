@@ -40,15 +40,21 @@ Layers:
 7. Timeout kills the PID namespace; capped output; copy-out of regular files only.
 
 Implementation notes:
+- Uploads expire after `UPLOAD_TTL_DAYS` (default 7) without use. An upload's mtime is its last-use time, reset on re-upload, job submit and job start; the hourly sweep deletes old ones.
 - Host paths are opened **inside init** (in the new mount namespace), because the kernel only binds mounts from the caller's own namespace.
 - init passes the supervisor an fd to `/work` for copy-out.
 - init scrubs its inherited argv/env memory and becomes non-dumpable. Otherwise `/proc/1/environ` would leak the worker's environment (found by the escape tests).
 - Workers run minibox with an empty environment.
+- Queue state changes are Lua scripts (enqueue with bound, start, complete with attempt token, reap). Each attempt writes to `jobs/<id>/runs/<token>/`; the hash's `run` field names the committed one. Execution is at least once; only one attempt commits.
+- Worker slots are supervised (restart with backoff); the heartbeat is its own task and outlives the slots during shutdown.
+- Uploads are pinned (`pins/<file_id>/<job_id>`) from submit to commit; publish/pin/delete take a striped `flock` in `DATA_DIR/locks`.
+- SQL runner: inputs passed in submission order (first = `data`), view names validated in `model.rs` and the runner; results streamed; fractional decimals as exact strings.
 
 ## Testing (all must pass before a commit)
-- `dev/test.sh` runs 59 tests:
+- `dev/test.sh` runs 92 tests:
+  - runtime: 13 pytest (SQL runner; dev-only venv `/opt/runtime-test`, never in the sandbox runtime);
   - sandbox: 12 unit + 17 escape + 9 functional;
-  - service: 11 unit + 10 integration against real Redis.
+  - service: 22 unit + 19 integration against real Redis.
 
   Escape tests run every attack goal under each layer configuration.
 - `deploy/e2e.sh` runs the docker compose deployment: 50 jobs on 3 workers, then a worker is killed mid-job and the job is re-queued, then the example client's smoke test.
@@ -60,8 +66,9 @@ Implementation notes:
 - The job's uid maps to the worker's uid.
 - No per-job cgroup: memory is limited by the container, with `WORKER_SLOTS=1`.
 - `/proc` is off by default.
-- Uploaded files (`DATA_DIR/files`) are never expired automatically; only job dirs and tmp are swept.
 
 ## Not built yet / open questions
+- `docs/review-and-queue-plan.md`: review findings are fixed; its standalone (no-Redis) queue design is deferred.
+- Rust formatting (`cargo fmt`) not yet applied repo-wide; planned as a separate commit with a CI check.
 - The LLM side (tool definition, retries on stderr, number verifier) from the original plan. It should call this service's API.
 - Which LLM provider/SDK, and where it deploys (which Kubernetes or Docker host).

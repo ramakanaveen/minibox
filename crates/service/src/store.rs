@@ -1,15 +1,29 @@
 //! Shared storage layout (DATA_DIR, visible to the API and every worker):
 //!
 //! ```text
-//! files/<sha256>.parquet        uploads, content-addressed (same file = same id)
+//! files/<sha256>.parquet        uploads, content-addressed (same file = same id);
+//!                               mtime = last use, so unused uploads can expire
+//! pins/<sha256>/<job id>        a job that was accepted with this upload and hasn't
+//!                               finished: the upload is never deleted while pinned
+//! locks/<xx>.lock               flock()s that serialise publishing, pinning and
+//!                               deleting uploads (striped by the id's first byte)
 //! tmp/                          uploads in progress
 //! jobs/<id>/spec.json           the validated job
 //! jobs/<id>/job/<code file>     the submitted code
-//! jobs/<id>/out/                /work copied out of the sandbox
-//! jobs/<id>/report.json         the sandbox report (status, stdout, stderr, layers)
+//! jobs/<id>/runs/<attempt>/     one directory per attempt; the job's `run` field in
+//!     report.json, out/         Redis names the one whose results count
 //! ```
+//!
+//! The locks are advisory `flock`s on files in DATA_DIR, so they work across every
+//! process on a host. When DATA_DIR is a network filesystem shared by several
+//! hosts, it must support `flock` (NFSv4 and most cloud file services do).
 
 use crate::model::{valid_file_id, valid_job_id, JobSpec};
+
+/// An attempt token: 32 lowercase hex characters (a simple UUID).
+pub fn valid_run(r: &str) -> bool {
+    r.len() == 32 && r.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 use anyhow::{Context, Result};
 use futures_util::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
@@ -36,7 +50,7 @@ impl Store {
     }
 
     pub async fn init(&self) -> Result<()> {
-        for d in ["files", "tmp", "jobs"] {
+        for d in ["files", "tmp", "jobs", "pins", "locks"] {
             tokio::fs::create_dir_all(self.root.join(d)).await.with_context(|| format!("creating {}/{d}", self.root.display()))?;
         }
         Ok(())
@@ -52,6 +66,83 @@ impl Store {
 
     pub fn job_dir(&self, id: &str) -> Option<PathBuf> {
         valid_job_id(id).then(|| self.root.join("jobs").join(id))
+    }
+
+    /// Where an attempt's report and outputs live. `None` is the layout of jobs
+    /// from before per-attempt directories (report.json and out/ in the job dir).
+    pub fn run_dir(&self, id: &str, run: Option<&str>) -> Option<PathBuf> {
+        let dir = self.job_dir(id)?;
+        match run {
+            None => Some(dir),
+            Some(r) if valid_run(r) => Some(dir.join("runs").join(r)),
+            Some(_) => None,
+        }
+    }
+
+    /// Run `f` holding the lock that covers upload `file_id` (blocking).
+    fn with_file_lock<T>(root: &Path, file_id: &str, f: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+        let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join("locks").join(format!("{}.lock", &file_id[..2])))?;
+        lock.lock()?;
+        let r = f();
+        let _ = lock.unlock();
+        r
+    }
+
+    /// Pin the uploads a job reads, so they can't expire before the job
+    /// finishes, and mark them used. Ok(Err(id)) if an upload doesn't exist
+    /// (any pins already taken are released).
+    pub async fn pin_inputs(&self, job_id: &str, file_ids: &[String]) -> Result<Result<(), String>> {
+        anyhow::ensure!(valid_job_id(job_id), "bad job id");
+        let root = self.root.clone();
+        let (job, ids) = (job_id.to_string(), file_ids.to_vec());
+        let missing = tokio::task::spawn_blocking(move || -> std::io::Result<Option<String>> {
+            for (i, id) in ids.iter().enumerate() {
+                if !valid_file_id(id) {
+                    return Ok(Some(id.clone()));
+                }
+                let found = Self::with_file_lock(&root, id, || {
+                    let file = root.join("files").join(format!("{id}.parquet"));
+                    if !file.is_file() {
+                        return Ok(false);
+                    }
+                    let pins = root.join("pins").join(id);
+                    std::fs::create_dir_all(&pins)?;
+                    std::fs::write(pins.join(&job), b"")?;
+                    std::fs::File::open(&file)?.set_modified(std::time::SystemTime::now())?;
+                    Ok(true)
+                })?;
+                if !found {
+                    for done in &ids[..i] {
+                        let _ = std::fs::remove_file(root.join("pins").join(done).join(&job));
+                    }
+                    return Ok(Some(id.clone()));
+                }
+            }
+            Ok(None)
+        })
+        .await??;
+        Ok(missing.map_or(Ok(()), Err))
+    }
+
+    /// Release a finished (or refused) job's pins.
+    pub async fn unpin_inputs(&self, job_id: &str, file_ids: &[String]) {
+        for id in file_ids.iter().filter(|id| valid_file_id(id)) {
+            let _ = tokio::fs::remove_file(self.root.join("pins").join(id).join(job_id)).await;
+        }
+    }
+
+    /// Mark a job directory as just used (results are kept JOB_TTL_S from completion).
+    pub async fn touch_job(&self, id: &str) {
+        if let Some(dir) = self.job_dir(id) {
+            let _ = tokio::task::spawn_blocking(move || std::fs::File::open(dir).and_then(|f| f.set_modified(std::time::SystemTime::now()))).await;
+        }
+    }
+
+    /// Delete a job that was never accepted.
+    pub async fn remove_job(&self, id: &str) {
+        if let Some(dir) = self.job_dir(id) {
+            let _ = tokio::fs::remove_dir_all(dir).await;
+        }
     }
 
     /// Stream an upload to disk, hashing as we go. Returns (file_id, size).
@@ -95,12 +186,33 @@ impl Store {
         }
         let id = hex::encode(hasher.finalize());
         let dest = self.file_path(&id).expect("sha256 hex is a valid id");
-        if dest.exists() {
-            let _ = tokio::fs::remove_file(&tmp).await; // already have it
-        } else {
-            tokio::fs::rename(&tmp, &dest).await.map_err(io)?;
-        }
+        // Publish under the file's lock, so a concurrent sweep can't delete the
+        // upload between "it's already there" and "mark it used".
+        let (root, fid) = (self.root.clone(), id.clone());
+        let published = tokio::task::spawn_blocking(move || {
+            Self::with_file_lock(&root, &fid, || {
+                if dest.is_file() {
+                    std::fs::File::open(&dest)?.set_modified(std::time::SystemTime::now())?;
+                    std::fs::remove_file(&tmp) // already have it
+                } else {
+                    std::fs::rename(&tmp, &dest)
+                }
+            })
+        })
+        .await
+        .map_err(|e| UploadError::Io(e.to_string()))?;
+        published.map_err(io)?;
         Ok((id, size))
+    }
+
+    /// Mark an upload as just used (sets its mtime to now), so it doesn't
+    /// expire while people are still running jobs on it. Returns false if
+    /// the file doesn't exist.
+    pub async fn touch_file(&self, file_id: &str) -> bool {
+        let Some(p) = self.file_path(file_id) else { return false };
+        tokio::task::spawn_blocking(move || std::fs::File::open(p).and_then(|f| f.set_modified(std::time::SystemTime::now())).is_ok())
+            .await
+            .unwrap_or(false)
     }
 
     /// Write spec.json and the code file for a new job.
@@ -118,29 +230,65 @@ impl Store {
         Ok(serde_json::from_slice(&raw)?)
     }
 
-    /// Path of an output file, if `rel` is a plain relative path inside out/.
-    pub fn output_path(&self, id: &str, rel: &str) -> Option<PathBuf> {
+    /// Path of an output file of attempt `run`, if `rel` is a plain relative path inside out/.
+    pub fn output_path(&self, id: &str, run: Option<&str>, rel: &str) -> Option<PathBuf> {
         let ok = !rel.is_empty()
             && rel.split('/').all(|c| !c.is_empty() && c != "." && c != ".." && !c.chars().any(|ch| ch.is_control()));
         if !ok {
             return None;
         }
-        Some(self.job_dir(id)?.join("out").join(rel))
+        Some(self.run_dir(id, run)?.join("out").join(rel))
     }
 
-    /// Delete job directories and stale temp uploads older than `ttl`.
-    pub async fn sweep(&self, ttl: std::time::Duration) -> usize {
+    /// Delete expired data; returns how many entries were removed:
+    /// - job directories and stale temp uploads older than `job_ttl`;
+    /// - uploads not used for `upload_ttl` and not pinned by an unfinished job
+    ///   (None keeps uploads forever). Pins of jobs whose directory is gone are
+    ///   released first.
+    pub async fn sweep(&self, job_ttl: std::time::Duration, upload_ttl: Option<std::time::Duration>) -> usize {
+        let root = self.root.clone();
+        tokio::task::spawn_blocking(move || Self::sweep_blocking(&root, job_ttl, upload_ttl)).await.unwrap_or(0)
+    }
+
+    fn sweep_blocking(root: &Path, job_ttl: std::time::Duration, upload_ttl: Option<std::time::Duration>) -> usize {
+        let older = |p: &Path, ttl: std::time::Duration| {
+            std::fs::symlink_metadata(p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > ttl)
+        };
+        let entries = |d: &Path| std::fs::read_dir(d).map(|rd| rd.flatten().map(|e| e.path()).collect::<Vec<_>>()).unwrap_or_default();
         let mut removed = 0;
         for sub in ["jobs", "tmp"] {
-            let Ok(mut rd) = tokio::fs::read_dir(self.root.join(sub)).await else { continue };
-            while let Ok(Some(e)) = rd.next_entry().await {
-                let old = e.metadata().await.ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|age| age > ttl);
-                if old {
-                    let p = e.path();
-                    let r = if p.is_dir() { tokio::fs::remove_dir_all(&p).await } else { tokio::fs::remove_file(&p).await };
+            for p in entries(&root.join(sub)) {
+                if older(&p, job_ttl) {
+                    let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
                     removed += r.is_ok() as usize;
                 }
             }
+        }
+        let Some(upload_ttl) = upload_ttl else { return removed };
+        for file in entries(&root.join("files")) {
+            let Some(id) = file.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".parquet")).filter(|id| valid_file_id(id)) else {
+                continue;
+            };
+            if !older(&file, upload_ttl) {
+                continue;
+            }
+            let pins = root.join("pins").join(id);
+            let deleted = Self::with_file_lock(root, id, || {
+                // Pins of jobs that no longer exist don't count.
+                for pin in entries(&pins) {
+                    let job = pin.file_name().and_then(|n| n.to_str()).map(|j| root.join("jobs").join(j));
+                    if job.is_none_or(|j| !j.is_dir()) {
+                        let _ = std::fs::remove_file(&pin);
+                    }
+                }
+                // Re-check under the lock: a re-upload or a new job may have just used it.
+                if !entries(&pins).is_empty() || !older(&file, upload_ttl) {
+                    return Ok(false);
+                }
+                let _ = std::fs::remove_dir(&pins);
+                std::fs::remove_file(&file).map(|_| true)
+            });
+            removed += matches!(deleted, Ok(true)) as usize;
         }
         removed
     }
@@ -178,15 +326,143 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    fn age(p: &Path, days: u64) {
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86400);
+        std::fs::File::open(p).unwrap().set_modified(t).unwrap();
+    }
+
+    #[tokio::test]
+    async fn unused_uploads_expire() {
+        let day = std::time::Duration::from_secs(86400);
+        let (s, dir) = tmp_store();
+        s.init().await.unwrap();
+        let (old, _) = s.save_upload(stream(vec![b"PAR1old-filePAR1"]), 1024).await.unwrap();
+        let (used, _) = s.save_upload(stream(vec![b"PAR1used-filePAR1"]), 1024).await.unwrap();
+        let (again, _) = s.save_upload(stream(vec![b"PAR1uploaded-againPAR1"]), 1024).await.unwrap();
+        let (fresh, _) = s.save_upload(stream(vec![b"PAR1fresh-filePAR1"]), 1024).await.unwrap();
+        for id in [&old, &used, &again] {
+            age(&s.file_path(id).unwrap(), 10);
+        }
+        assert!(s.touch_file(&used).await, "a job used it");
+        s.save_upload(stream(vec![b"PAR1uploaded-againPAR1"]), 1024).await.unwrap();
+        assert!(!s.touch_file(&"0".repeat(64)).await, "unknown files can't be touched");
+        std::fs::write(dir.join("files").join("notes.txt"), "not an upload").unwrap();
+        age(&dir.join("files").join("notes.txt"), 10);
+
+        assert_eq!(s.sweep(day, None).await, 0, "no upload TTL: uploads are kept");
+        assert!(s.file_exists(&old));
+
+        assert_eq!(s.sweep(day, Some(7 * day)).await, 1);
+        assert!(!s.file_exists(&old), "unused for 10 days, TTL 7: deleted");
+        for id in [&used, &again, &fresh] {
+            assert!(s.file_exists(id), "recently used uploads are kept");
+        }
+        assert!(dir.join("files").join("notes.txt").exists(), "only *.parquet uploads are swept");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
+    async fn old_job_dirs_expire() {
+        let day = std::time::Duration::from_secs(86400);
+        let (s, dir) = tmp_store();
+        s.init().await.unwrap();
+        let (old, new) = (dir.join("jobs").join("old"), dir.join("jobs").join("new"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        age(&old, 8);
+        assert_eq!(s.sweep(7 * day, None).await, 1);
+        assert!(!old.exists() && new.exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn output_paths_stay_inside() {
         let (s, _) = tmp_store();
         let id = uuid::Uuid::new_v4().to_string();
-        assert!(s.output_path(&id, "result.json").is_some());
-        assert!(s.output_path(&id, "a/b.csv").is_some());
+        let run = uuid::Uuid::new_v4().simple().to_string();
+        assert!(s.output_path(&id, Some(&run), "result.json").unwrap().ends_with(format!("runs/{run}/out/result.json")));
+        assert!(s.output_path(&id, None, "a/b.csv").unwrap().ends_with(format!("{id}/out/a/b.csv")), "legacy layout");
         for bad in ["", "../spec.json", "a/../../x", "/etc/passwd", "a//b"] {
-            assert!(s.output_path(&id, bad).is_none(), "{bad}");
+            assert!(s.output_path(&id, Some(&run), bad).is_none(), "{bad}");
         }
-        assert!(s.output_path("not-a-uuid", "x").is_none());
+        for bad_run in ["", "..", "../../etc", &run.to_uppercase(), &format!("{run}0")] {
+            assert!(s.output_path(&id, Some(bad_run), "x").is_none(), "{bad_run}");
+        }
+        assert!(s.output_path("not-a-uuid", None, "x").is_none());
+    }
+
+    async fn job(s: &Store) -> String {
+        let id = uuid::Uuid::new_v4().to_string();
+        tokio::fs::create_dir_all(s.job_dir(&id).unwrap()).await.unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn pinned_uploads_never_expire() {
+        let day = std::time::Duration::from_secs(86400);
+        let (s, dir) = tmp_store();
+        s.init().await.unwrap();
+        let (fid, _) = s.save_upload(stream(vec![b"PAR1pinnedPAR1"]), 1024).await.unwrap();
+        let j = job(&s).await;
+        assert_eq!(s.pin_inputs(&j, std::slice::from_ref(&fid)).await.unwrap(), Ok(()));
+        age(&s.file_path(&fid).unwrap(), 30);
+        assert_eq!(s.sweep(day, Some(day)).await, 0);
+        assert!(s.file_exists(&fid), "a queued job's input survives any wait");
+        s.unpin_inputs(&j, std::slice::from_ref(&fid)).await;
+        assert_eq!(s.sweep(day, Some(day)).await, 1);
+        assert!(!s.file_exists(&fid), "unpinned and unused: deleted");
+
+        // Pins of jobs that no longer exist don't keep a file alive.
+        let (fid, _) = s.save_upload(stream(vec![b"PAR1orphanPAR1"]), 1024).await.unwrap();
+        let gone = uuid::Uuid::new_v4().to_string();
+        std::fs::create_dir_all(dir.join("pins").join(&fid)).unwrap();
+        std::fs::write(dir.join("pins").join(&fid).join(&gone), b"").unwrap();
+        age(&s.file_path(&fid).unwrap(), 30);
+        assert_eq!(s.sweep(day, Some(day)).await, 1);
+        assert!(!dir.join("pins").join(&fid).exists());
+
+        assert_eq!(s.pin_inputs(&j, std::slice::from_ref(&fid)).await.unwrap(), Err(fid.clone()), "missing upload");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Sweeps race submissions: a job is accepted if and only if its upload survives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sweep_never_deletes_an_upload_a_job_was_accepted_with() {
+        let day = std::time::Duration::from_secs(86400);
+        let (s, dir) = tmp_store();
+        s.init().await.unwrap();
+        for i in 0..200 {
+            let body: &'static [u8] = Box::leak(format!("PAR1race-{i}PAR1").into_bytes().into_boxed_slice());
+            let (fid, _) = s.save_upload(stream(vec![body]), 1024).await.unwrap();
+            age(&s.file_path(&fid).unwrap(), 30);
+            let j = job(&s).await;
+            let (s1, s2, f) = (s.clone(), s.clone(), fid.clone());
+            let sweep = tokio::spawn(async move { s1.sweep(day, Some(day)).await });
+            let pin = tokio::spawn(async move { s2.pin_inputs(&j, &[f]).await.unwrap() });
+            let (_, pinned) = (sweep.await.unwrap(), pin.await.unwrap());
+            assert_eq!(pinned.is_ok(), s.file_exists(&fid), "round {i}: accepted={} but file exists={}", pinned.is_ok(), s.file_exists(&fid));
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Sweeps race re-uploads: an upload that returned an id always left that file in place.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sweep_never_deletes_a_file_that_was_just_uploaded_again() {
+        let day = std::time::Duration::from_secs(86400);
+        let (s, dir) = tmp_store();
+        s.init().await.unwrap();
+        for i in 0..200 {
+            let body: &'static [u8] = Box::leak(format!("PAR1again-{i}PAR1").into_bytes().into_boxed_slice());
+            let (fid, _) = s.save_upload(stream(vec![body]), 1024).await.unwrap();
+            age(&s.file_path(&fid).unwrap(), 30);
+            let (s1, s2) = (s.clone(), s.clone());
+            let sweep = tokio::spawn(async move { s1.sweep(day, Some(day)).await });
+            let up = tokio::spawn(async move { s2.save_upload(stream(vec![body]), 1024).await });
+            sweep.await.unwrap();
+            let (again, _) = up.await.unwrap().unwrap();
+            assert_eq!(again, fid);
+            assert!(s.file_exists(&fid), "round {i}: the upload succeeded, so its file must exist");
+        }
+        std::fs::remove_dir_all(dir).ok();
     }
 }

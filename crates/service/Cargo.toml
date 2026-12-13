@@ -31,5 +31,6 @@ uuid = { version = "1.29.3", features = ["v4"] }
 bytes = "1.12.2"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
 http-body-util = "0.1.5"
 tower = { version = "0.5.3", features = ["util"] }

@@ -13,7 +13,11 @@ ENV UV_PYTHON_PREFERENCE=only-system \
     UV_PROJECT_ENVIRONMENT=/opt/runtime/.venv \
     UV_LINK_MODE=copy
 COPY runtime/pyproject.toml runtime/uv.lock runtime/sql_runner.py /opt/runtime/
-RUN cd /opt/runtime && uv sync --frozen --no-cache
+# The sandbox runtime gets only the job dependencies; the runtime's own tests
+# (pytest, dev group) get a separate venv that never reaches the runtime image.
+RUN cd /opt/runtime && uv sync --frozen --no-cache --no-dev \
+ && UV_PROJECT_ENVIRONMENT=/opt/runtime-test/.venv uv sync --frozen --no-cache
+RUN rustup component add rustfmt clippy
 RUN useradd -m -u 1000 dev \
  && chown -R dev /usr/local/cargo \
  && mkdir -p /home/dev/target && chown dev /home/dev/target

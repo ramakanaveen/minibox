@@ -18,6 +18,7 @@ x-common: &common
     REDIS_URL: redis://redis:6379
     DATA_DIR: /data
     API_KEYS: ${API_KEYS:-dev-key-change-me}
+    UPLOAD_TTL_DAYS: ${UPLOAD_TTL_DAYS:-7}   # delete uploads unused for this long; 0 = keep forever
     RUST_LOG: info
   volumes:
     - data:/data

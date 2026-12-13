@@ -35,6 +35,7 @@ data:
   DATA_DIR: /data
   MAX_UPLOAD_MB: "2048"
   MAX_TIMEOUT_S: "300"
+  UPLOAD_TTL_DAYS: "7" # delete uploads unused for this long; 0 = keep forever
   WORKER_SLOTS: "1"
   SANDBOX_WORK_MB: "512"
   SANDBOX_TMP_MB: "256"

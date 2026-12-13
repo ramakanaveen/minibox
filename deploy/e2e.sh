@@ -16,7 +16,7 @@ for _ in $(seq 1 60); do curl -fs "$API/healthz" >/dev/null && break; sleep 1; d
 curl -fs "$API/healthz"; echo
 
 echo "== make a 1M-row Parquet file"
-docker run --rm -v "$TMP":/out --entrypoint /opt/runtime/.venv/bin/python minibox:latest -c "
+docker run --rm --user "$(id -u):$(id -g)" -v "$TMP":/out --entrypoint /opt/runtime/.venv/bin/python minibox:latest -c "
 import polars as pl; n=1_000_000
 pl.DataFrame({'region': ['north','south','east','west']*(n//4), 'amount': [i%100 for i in range(n)]}).write_parquet('/out/sales.parquet')"
 

@@ -58,7 +58,29 @@ impl Report {
     }
 }
 
-/// Arguments for `minibox run` for this job; `/work` is copied out to `out`.
+/// The start of every `minibox run` command line, for v1 kinds and profile
+/// jobs alike: report format, time and resource limits, and where `/work` is
+/// copied out to. One place, so a limit can't apply to one path and not the other.
+pub fn base_args(s: &Settings, timeout_s: u64, out: &std::path::Path) -> Vec<String> {
+    let mut a: Vec<String> = vec!["run".into(), "--json".into()];
+    let mut push = |k: &str, v: String| {
+        a.push(k.into());
+        a.push(v);
+    };
+    push("--timeout", timeout_s.to_string());
+    push("--work-mb", s.work_mb.to_string());
+    push("--tmp-mb", s.tmp_mb.to_string());
+    push("--nproc", s.nproc.to_string());
+    if let Some(m) = s.mem_mb {
+        push("--mem-mb", m.to_string());
+    }
+    push("--out", out.display().to_string());
+    a
+}
+
+/// Arguments for `minibox run` for a v1 job (`kind` python, sql or shell, in
+/// the shared runtime at /opt/runtime); `/work` is copied out to `out`.
+/// Profile jobs are built by `exec::Run::args` on the same [`base_args`].
 pub fn build_args(
     s: &Settings,
     store: &Store,
@@ -67,19 +89,11 @@ pub fn build_args(
 ) -> Result<Vec<String>> {
     let dir = store.job_dir(&spec.id).context("bad job id")?;
     let kind = spec.kind.context("not a v1 job (no kind)")?;
-    let mut a: Vec<String> = vec!["run".into(), "--json".into()];
+    let mut a = base_args(s, spec.timeout_s, out);
     let mut push = |k: &str, v: String| {
         a.push(k.into());
         a.push(v);
     };
-    push("--timeout", spec.timeout_s.to_string());
-    push("--work-mb", s.work_mb.to_string());
-    push("--tmp-mb", s.tmp_mb.to_string());
-    push("--nproc", s.nproc.to_string());
-    if let Some(m) = s.mem_mb {
-        push("--mem-mb", m.to_string());
-    }
-    push("--out", out.display().to_string());
     push(
         "--job",
         format!(
@@ -231,6 +245,8 @@ mod tests {
             id: id.clone(),
             kind: Some(Kind::Sql),
             profile: None,
+            entrypoint: None,
+            access: None,
             inputs: vec![InputSpec::File {
                 file_id: fid.clone(),
                 name: "data.parquet".into(),
@@ -240,6 +256,21 @@ mod tests {
         };
         let out = std::path::Path::new("/data/jobs/x/runs/r1/out");
         let a = build_args(&s, &store, &spec, out).unwrap().join(" ");
+        // v1 command lines are a compatibility surface: pinned exactly.
+        assert_eq!(
+            a,
+            format!(
+                "run --json --timeout 9 --work-mb {} --tmp-mb {} --nproc {} \
+                 --out /data/jobs/x/runs/r1/out --job query.sql=/data/jobs/{id}/job/query.sql \
+                 --input data.parquet=/data/files/{fid}.parquet \
+                 -- python -I -B /opt/runtime/sql_runner.py /job/query.sql data.parquet",
+                s.work_mb, s.tmp_mb, s.nproc
+            )
+        );
+        s.mem_mb = Some(700);
+        let with_mem = build_args(&s, &store, &spec, out).unwrap().join(" ");
+        assert!(with_mem.contains(&format!("--nproc {} --mem-mb 700 --out", s.nproc)));
+        s.mem_mb = None;
         assert!(a.starts_with("run --json --timeout 9 "), "{a}");
         assert!(a.contains("--out /data/jobs/x/runs/r1/out"), "{a}");
         assert!(

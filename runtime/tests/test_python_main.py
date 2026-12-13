@@ -141,3 +141,53 @@ def test_self_containing_results_are_adapter_errors(launch, capsys):
     code, result = launch("def main(params):\n    x = []\n    x.append(x)\n    return x\n")
     assert (code, result) == (launch.mod.ADAPTER_ERROR, None)
     assert "nested too deeply" in capsys.readouterr().err
+
+
+# ---- the `script` entrypoint: plain scripts, no main() ----
+
+
+@pytest.fixture
+def plain(launch, monkeypatch):
+    def run(script, raw_params="{}"):
+        monkeypatch.setattr("sys.argv", ["launcher.py", "--script"])
+        return launch(script, raw_params=raw_params)
+
+    return run
+
+
+def test_plain_scripts_run_top_to_bottom_without_main(plain, capsys):
+    code, result = plain("print('hello from', __name__)\n")
+    assert (code, result) == (0, None)
+    assert capsys.readouterr().out == "hello from __main__\n"
+
+
+def test_plain_scripts_read_params_and_may_write_a_result(plain, tmp_path):
+    # In the sandbox these are /job/params.json and /work/result.json.
+    script = (
+        "import json\nfrom decimal import Decimal\n"
+        f"p = json.load(open({str(tmp_path / 'params.json')!r}), parse_float=Decimal)\n"
+        f"open({str(tmp_path / 'result.json')!r}, 'w').write(str(p['x'] * 2))\n"
+    )
+    code, _ = plain(script, '{"x": 0.1000000000000000000001}')
+    assert code == 0
+    assert (tmp_path / "result.json").read_text() == "0.2000000000000000000002"
+
+
+def test_plain_script_failures_and_exit_codes(plain, capsys):
+    code, _ = plain("1/0\n")
+    assert code == 1 and "ZeroDivisionError" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as e:
+        plain("import sys\nsys.exit(7)\n")
+    assert e.value.code == 7
+
+
+def test_a_main_function_is_not_called_by_the_script_entrypoint(plain):
+    code, result = plain("def main(params):\n    return 1\n")
+    assert (code, result) == (0, None)
+
+
+def test_adapter_errors_end_stderr_with_the_launcher_line(launch, capsys):
+    # boxd treats exit 3 as an adapter error only with this as the last stderr line.
+    code, _ = launch("import sys\nprint('noise', file=sys.stderr)\n")
+    assert code == 3
+    assert capsys.readouterr().err.rstrip("\n").splitlines()[-1].startswith("minibox python-main: ")

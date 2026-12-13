@@ -23,7 +23,7 @@
 //! keep every digit.
 
 use crate::exec;
-use crate::model::{valid_job_id, InputSpec, JobSpec, JobState, SubmitRequest, SubmitV2};
+use crate::model::{valid_job_id, Access, InputSpec, JobSpec, JobState, SubmitRequest, SubmitV2};
 use crate::profiles::{self, Profile, Profiles};
 use crate::queue::{now, Queue};
 use crate::sandbox::Report;
@@ -152,6 +152,37 @@ fn may_use(p: &Profile, caller: &Caller) -> bool {
                 .key
                 .as_ref()
                 .is_some_and(|k| p.allowed_keys.iter().any(|a| a == k)))
+}
+
+/// Whether `caller` may see job `id` (its status, result and files).
+///
+/// - v1 jobs and ordinary profile jobs: every accepted caller, as in v1.
+/// - Jobs of a profile restricted at admission: the key that submitted them
+///   and the keys the profile allows now.
+/// - Profile jobs admitted before access was recorded: their profile's
+///   current configuration decides; a profile that is restricted or no
+///   longer configured admits only its currently allowed keys (fail closed).
+///
+/// A job that can't be checked is treated as unknown, so the answer never
+/// reveals that a hidden job exists.
+async fn may_read(st: &AppState, id: &str, caller: &Caller) -> bool {
+    let Ok(spec) = st.store.load_spec(id).await else {
+        return false;
+    };
+    let Some(resolved) = &spec.profile else {
+        return true; // a v1 job
+    };
+    let current = st.profiles.get(&resolved.profile);
+    let owner = match spec.access {
+        Some(Access::Everyone) => return true,
+        Some(Access::Restricted { owner }) => Some(owner),
+        None if current.is_some_and(|p| !p.restricted) => return true,
+        None => None,
+    };
+    let Some(key) = caller.key.as_ref().filter(|_| caller.authenticated) else {
+        return false;
+    };
+    owner.as_ref() == Some(key) || current.is_some_and(|p| p.allowed_keys.contains(key))
 }
 
 async fn health(State(st): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
@@ -304,6 +335,8 @@ async fn submit_v1(
         id: uuid::Uuid::new_v4().to_string(),
         kind: Some(req.kind),
         profile: None,
+        entrypoint: None,
+        access: None,
         inputs,
         timeout_s,
         created_at: now(),
@@ -338,6 +371,13 @@ async fn submit_v2(
             ),
         ));
     }
+    let access = match (profile.restricted, &caller.key) {
+        (false, _) => Access::Everyone,
+        (true, Some(owner)) => Access::Restricted {
+            owner: owner.clone(),
+        },
+        (true, None) => return Err(err(StatusCode::FORBIDDEN, "restricted profile")),
+    };
     crate::model::validate_code(&req.script, "script", &st.settings).map_err(bad)?;
     // The caller's text, byte for byte: never re-encoded, so no number is rounded.
     let params = req.parameters.as_ref().map_or("{}", |p| p.get());
@@ -381,6 +421,9 @@ async fn submit_v2(
         id: uuid::Uuid::new_v4().to_string(),
         kind: None,
         profile: Some(resolved),
+        entrypoint: Some(req.entrypoint),
+        // Results of a restricted profile's jobs are as restricted as the profile.
+        access: Some(access),
         inputs,
         timeout_s,
         created_at: now(),
@@ -475,9 +518,13 @@ fn number_or_text(k: &str, v: &str) -> Option<Value> {
 
 async fn status_v1(
     State(st): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
     Query(q): Query<WaitQuery>,
 ) -> ApiResult<Json<StatusBody>> {
+    if !may_read(&st, &id, &caller).await {
+        return Err(err(StatusCode::NOT_FOUND, "no such job"));
+    }
     let f = wait_for(&st, &id, q.wait).await?;
     let mut out = Map::new();
     out.insert("job_id".into(), id.clone().into());
@@ -512,9 +559,13 @@ async fn status_v1(
 /// v2: the same fields as `boxd run`'s report, plus the job's timestamps.
 async fn status_v2(
     State(st): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
     Query(q): Query<WaitQuery>,
 ) -> ApiResult<Json<StatusBody>> {
+    if !may_read(&st, &id, &caller).await {
+        return Err(err(StatusCode::NOT_FOUND, "no such job"));
+    }
     let f = wait_for(&st, &id, q.wait).await?;
     let mut out = Map::new();
     out.insert("job_id".into(), id.clone().into());
@@ -572,9 +623,10 @@ async fn status_v2(
 
 async fn job_file(
     State(st): State<Arc<AppState>>,
+    Extension(caller): Extension<Caller>,
     Path((id, path)): Path<(String, String)>,
 ) -> ApiResult<Response> {
-    if !valid_job_id(&id) {
+    if !valid_job_id(&id) || !may_read(&st, &id, &caller).await {
         return Err(err(StatusCode::NOT_FOUND, "no such file"));
     }
     let fields = st

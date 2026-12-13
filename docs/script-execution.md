@@ -153,7 +153,11 @@ These six choices are decided. Implement them as written, so the design stays si
 
 ## 3. Share one execution path
 
-> **Status:** implemented for profile jobs. `boxd run`, `boxd check-env` and the worker all run profile jobs through `exec.rs`, which handles preparation, `minibox` arguments, the outcome and the exact result. Pins are checked again before every attempt. **Remaining:** v1 `kind`s still use the legacy argument builder in `sandbox.rs`; they aren't yet adapters. `python-main` always needs `main(params)`, and there is no plain-script adapter yet.
+> **Status:** implemented for profile jobs. `boxd run`, `boxd check-env` and the worker all run profile jobs through `exec.rs`, which handles preparation, `minibox` arguments, the outcome and the exact result. Pins are checked again before every attempt. Plain scripts run with the `script` entrypoint, which needs no `main()`.
+>
+> **Reviewed and deferred:** v1 `kind`s keep their own argument builder (`sandbox::build_args`), whose exact command line is pinned by a test.
+> - **Already shared:** the limits and copy-out prefix (`sandbox::base_args`), the `minibox` invocation with an empty environment, outcomes and exact result reading.
+> - **Not yet moved:** turning v1 kinds into adapters over a built-in `/opt/runtime` profile would change no behaviour, but it touches persisted v1 jobs, so it is left for a separate change.
 
 Use small modules within the service crate. The local command and [worker](../crates/service/src/worker.rs) should both call the same preparation, sandbox invocation and result collection code. Keep queue claims and retries in the worker.
 
@@ -170,7 +174,8 @@ Use small modules within the service crate. The local command and [worker](../cr
 > - `POST /v2/files` (any format, stored as `files/<sha256>.data` beside Parquet), `GET /v2/profiles`, `POST /v2/jobs`, `GET /v2/jobs/{id}` and downloads ([api.md](api.md#v2-profile-jobs)).
 > - v1 is unchanged except that `result` is now exact.
 > - Integration tests show that `boxd run` and HTTP give identical results digit for digit.
-> - **Remaining:** the mixed-file demo checks Parquet only by its bytes, because the quant-demo environment has no pyarrow.
+> - **Mixed files:** `examples/tables` (profile `tables-demo`, pyarrow only) values CSV trades at Parquet prices. It writes Parquet and CSV and returns exact decimal totals, identically over HTTP and through `boxd run`.
+> - **Restricted results:** jobs of restricted profiles are visible only to their submitter and the allowed keys, on both API versions.
 
 Keep the [v1 routes](../crates/service/src/api.rs), persisted jobs, upload IDs and downloads compatible. Add a thin v2 mapping to the same execution path. Avoid a second execution implementation.
 

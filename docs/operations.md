@@ -198,7 +198,7 @@ Profiles (v2 jobs and `boxd run`) are deployment data, not part of the image. To
 4. **Publish a new snapshot or version** by adding a new directory and pointing the profile at it. Never change files in place: jobs already queued with the old ones end with `dataset snapshot unavailable` or `profile revision unavailable` instead of silently using new data.
 5. **Grant restricted profiles** to named keys: `API_KEYS=batch:<secret>,…` and `allowed_keys = ["batch"]`.
 
-`deploy/Dockerfile` has a `runtime-demo` target: the runtime image plus the quant-demo profile, which `deploy/e2e.sh` uses.
+`deploy/Dockerfile` has a `runtime-demo` target: the runtime image plus the demo profiles (quant-demo and tables-demo), which `deploy/e2e.sh` uses.
 
 ## Upgrading
 
@@ -209,7 +209,7 @@ Profiles (v2 jobs and `boxd run`) are deployment data, not part of the image. To
   3. Stop the old workers, deploy v0.3 (API and workers), then remove Redis and its settings (`REDIS_URL`, `REDIS_PREFIX`).
 
   Uploads carry over. Status and results of jobs that finished before the upgrade aren't served by v0.3, because their status lived in Redis; their files stay in `DATA_DIR` until the sweep removes them.
-- **Adding profiles and v2 (after v0.3):** no migration is needed. v1 routes, jobs, uploads and results are unchanged, except that `result` now keeps the exact digits `result.json` contains (it used to be re-encoded through floats). Two things to check:
+- **Upgrading from v0.3 to v0.4** (profiles and the v2 API): no migration is needed. v1 routes, jobs, uploads and results are unchanged, except that `result` now keeps the exact digits `result.json` contains (it used to be re-encoded through floats). Two things to check:
   - **API keys containing `:`.** An `API_KEYS` entry whose part before the first `:` is a plain name (`letters digits - _ .`) is now read as `name:secret`. Check for existing keys of that form.
   - **Mixed versions.** Old workers can't run v2 jobs, so roll out the workers before the API.
 - **Allow-list changes:** if you change the seccomp allow-list, regenerate `deploy/worker-seccomp.json` (`minibox docker-seccomp`) and roll it out to nodes **before** the new image.

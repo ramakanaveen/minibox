@@ -111,7 +111,7 @@ All `/v1` and `/v2` routes need `Authorization: Bearer <key>` when `API_KEYS` is
 | `GET /v1/jobs/{id}/files/{path}` | Download a file the job wrote to `/work`. |
 | `POST /v2/files` | Upload any file (Parquet, CSV, JSON, ...). Returns `201 {file_id, size, parquet}`. |
 | `GET /v2/profiles` | The profiles this key may use. |
-| `POST /v2/jobs` | `{profile, parameters, script, inputs, limits}`. Returns `202`; `403` for a restricted profile the key may not use. |
+| `POST /v2/jobs` | `{profile, parameters, script, entrypoint, inputs, limits}`. Returns `202`; `403` for a restricted profile the key may not use. Jobs of restricted profiles are visible only to their submitter and the allowed keys. |
 | `GET /v2/jobs/{id}?wait=N` | Status and results, in the shape of `boxd run`'s report, with `result` exact. |
 | `GET /healthz` | Liveness and queue depth (no auth). |
 

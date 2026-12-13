@@ -99,6 +99,10 @@ pub struct SubmitV2 {
     #[serde(default)]
     pub parameters: Option<Box<serde_json::value::RawValue>>,
     pub script: String,
+    /// `main` (default): call `main(params)`, its return value is the result.
+    /// `script`: run the script top to bottom, like `python script.py`.
+    #[serde(default)]
+    pub entrypoint: crate::exec::Entrypoint,
     #[serde(default)]
     pub inputs: Vec<InputRequest>,
     #[serde(default)]
@@ -122,9 +126,29 @@ pub struct JobSpec {
     /// were admitted with; every attempt checks them again before running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<crate::profiles::Resolved>,
+    /// Profile jobs: how the script is started (absent = `main`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entrypoint: Option<crate::exec::Entrypoint>,
+    /// Profile jobs: who may read the job's status and files, recorded at
+    /// admission. `None` for v1 jobs (every accepted caller, as always) and in
+    /// profile-job specs written before access was recorded, which are
+    /// treated as restricted if their profile is restricted now, or no
+    /// longer configured (see `api::may_read`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<Access>,
     pub inputs: Vec<InputSpec>,
     pub timeout_s: u64,
     pub created_at: u64,
+}
+
+/// Who may read a profile job, decided when it was admitted.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Access {
+    /// An ordinary profile: every accepted caller.
+    Everyone,
+    /// A restricted profile: the submitting key, and the keys the profile allows now.
+    Restricted { owner: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

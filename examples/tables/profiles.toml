@@ -1,0 +1,9 @@
+# Profile configuration for the tables demo. The dev image installs it, with
+# quant-demo's, as /etc/minibox/profiles.toml. See docs/profiles.md.
+[profiles.tables-demo]
+version = "1"
+adapter = "python-main"
+environment = "/opt/minibox-profiles/tables-demo/1"
+imports = ["pyarrow", "pyarrow.csv", "pyarrow.parquet", "pyarrow.compute"]
+timeout_s = 30
+max_timeout_s = 120

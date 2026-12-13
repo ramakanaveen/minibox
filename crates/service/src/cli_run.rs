@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! boxd run --profile NAME --script FILE [--params JSON | --params-file FILE]
-//!          [--input NAME=PATH]... [--output DIR] [--timeout SECS]
+//!          [--entrypoint main|script] [--input NAME=PATH]... [--output DIR] [--timeout SECS]
 //! ```
 //!
 //! Prints one JSON report on stdout (the script's own output is inside it,
@@ -25,6 +25,8 @@ usage: boxd run --profile NAME --script FILE [OPTIONS]
   --script FILE         the script to run (python-main: defines main(params))
   --params JSON         parameters, a JSON object (default {})
   --params-file FILE    parameters from a JSON file instead
+  --entrypoint MODE     main (default): call main(params), its return value is the result;
+                        script: run the script top to bottom (params in /job/params.json)
   --input NAME=PATH     also mount a local file or directory at /input/NAME (repeatable)
   --output DIR          copy the files the script left in /work here (new or empty directory)
   --timeout SECS        time limit (default: the profile's)
@@ -43,6 +45,7 @@ struct Opts {
     script: PathBuf,
     params: Option<String>,
     params_file: Option<PathBuf>,
+    entrypoint: exec::Entrypoint,
     inputs: Vec<(String, PathBuf)>,
     output: Option<PathBuf>,
     timeout: Option<u64>,
@@ -62,6 +65,11 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             "--script" => o.script = val()?.into(),
             "--params" => o.params = Some(val()?),
             "--params-file" => o.params_file = Some(val()?.into()),
+            "--entrypoint" => {
+                let v = val()?;
+                o.entrypoint = exec::Entrypoint::parse(&v)
+                    .ok_or_else(|| format!("--entrypoint is main or script, got {v:?}"))?;
+            }
             "--input" => {
                 let v = val()?;
                 let (name, path) = v
@@ -270,6 +278,7 @@ pub async fn main(args: &[String]) -> i32 {
         params: &raw_params,
         inputs: &inputs,
         shares: &[],
+        entrypoint: opts.entrypoint,
         timeout_s,
     };
     let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
@@ -299,7 +308,7 @@ pub async fn main(args: &[String]) -> i32 {
 
     let out_dir = dir.0.join("out");
     let result = exec::read_result(&out_dir);
-    let (state, error) = exec::outcome(&report);
+    let (state, error) = exec::outcome(&report, opts.entrypoint);
     let mut copy_error = None;
     if let Some(dest) = &opts.output {
         if let Err(e) = std::fs::create_dir_all(dest)
@@ -386,6 +395,7 @@ pub async fn check_env(args: &[String]) -> i32 {
         params: "{}",
         inputs: &[],
         shares: &[],
+        entrypoint: exec::Entrypoint::Main,
         timeout_s: settings.default_timeout_s,
     };
     match run.execute(&dir.0).await {
@@ -438,6 +448,17 @@ mod tests {
             vec![("trades.csv".to_string(), PathBuf::from("/data/t.csv"))]
         );
         assert_eq!(o.timeout, Some(20));
+        assert_eq!(o.entrypoint, exec::Entrypoint::Main, "main by default");
+        let o = parse(&args(&[
+            "--profile",
+            "p",
+            "--script",
+            "x",
+            "--entrypoint",
+            "script",
+        ]))
+        .unwrap();
+        assert_eq!(o.entrypoint, exec::Entrypoint::Script);
     }
 
     #[test]
@@ -455,6 +476,10 @@ mod tests {
             (
                 vec!["--profile", "p", "--script", "x", "--timeout", "soon"],
                 "whole seconds",
+            ),
+            (
+                vec!["--profile", "p", "--script", "x", "--entrypoint", "eval"],
+                "main or script",
             ),
             (
                 vec![

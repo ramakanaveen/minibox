@@ -83,6 +83,26 @@ def profile_jobs():
         print("FAILED csv job", v)
         sys.exit(1)
     print("CSV upload through /v2/files: ok")
+    # The tables example: CSV trades valued at Parquet prices, exact decimal totals.
+    tables = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples", "tables")
+    ids = {n: call("POST", "/v2/files", open(os.path.join(tables, "data", n), "rb").read(),
+                   "application/octet-stream")["file_id"] for n in ("trades.csv", "prices.parquet")}
+    body = json.dumps({"profile": "tables-demo", "script": open(os.path.join(tables, "value_trades.py")).read(),
+                       "inputs": [{"file_id": f, "name": n} for n, f in ids.items()]}).encode()
+    job = call("POST", "/v2/jobs", body)["job_id"]
+    v = call_exact("GET", f"/v2/jobs/{job}?wait=30")
+    if v["status"] != "succeeded" or v["result"]["total"] != Decimal("217178.1250"):
+        print("FAILED tables job", v)
+        sys.exit(1)
+    print("CSV + Parquet tables job: total", v["result"]["total"])
+    # A plain script (no main()) through the script entrypoint.
+    job = call("POST", "/v2/jobs", json.dumps({"profile": "tables-demo", "entrypoint": "script",
+                                                "script": "import pyarrow; print(pyarrow.__version__)"}).encode())["job_id"]
+    v = call("GET", f"/v2/jobs/{job}?wait=30")
+    if v["status"] != "succeeded" or not v["logs"]["stdout"].strip():
+        print("FAILED plain script", v)
+        sys.exit(1)
+    print("plain script: ok")
 
 
 def submit(kind, code, fid, **kw):

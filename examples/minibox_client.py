@@ -128,10 +128,13 @@ class Minibox:
         return json.loads(self._call("GET", "/v2/profiles"))["profiles"]
 
     def submit_profile(self, profile: str, script: str, parameters=None, inputs=None,
-                       timeout_s: int | None = None) -> str:
+                       timeout_s: int | None = None, entrypoint: str = "main") -> str:
         """Queue a script for `profile`; returns its job_id. `inputs` maps a name
-        under /input to a file_id (upload_file) or {"share_path": ...}."""
+        under /input to a file_id (upload_file) or {"share_path": ...}.
+        entrypoint "main" calls main(params); "script" runs a plain script."""
         body = {"profile": profile, "script": script, "parameters": parameters or {}}
+        if entrypoint != "main":
+            body["entrypoint"] = entrypoint
         if inputs:
             body["inputs"] = [
                 {"name": n, **(v if isinstance(v, dict) else {"file_id": v})} for n, v in inputs.items()
@@ -151,9 +154,9 @@ class Minibox:
                 raise TimeoutError(f"job {job_id} still {job['status']} after {limit_s}s")
 
     def run_profile(self, profile: str, script: str, parameters=None, inputs=None,
-                    timeout_s: int | None = None) -> dict:
+                    timeout_s: int | None = None, entrypoint: str = "main") -> dict:
         """Submit a profile job and wait."""
-        return self.wait_profile(self.submit_profile(profile, script, parameters, inputs, timeout_s))
+        return self.wait_profile(self.submit_profile(profile, script, parameters, inputs, timeout_s, entrypoint))
 
     def download_v2(self, job_id: str, path: str) -> bytes:
         return self._call("GET", f"/v2/jobs/{job_id}/files/{path}")
@@ -181,4 +184,6 @@ if __name__ == "__main__":
         job = mb.run_profile("quant-demo", convert, {"notional": Decimal("1000000.50")})
         assert job["status"] == "succeeded" and job["result"] == Decimal("1085000.542500"), job
         print("profile:", job["result"])
+        job = mb.run_profile("quant-demo", "print('plain')", entrypoint="script")
+        assert job["status"] == "succeeded" and job["logs"]["stdout"] == "plain\n", job
     print("client smoke test passed")

@@ -277,7 +277,7 @@ impl Worker {
         match result {
             Ok(report) => {
                 let (state, error) = if spec.profile.is_some() {
-                    exec::outcome(&report)
+                    exec::outcome(&report, spec.entrypoint.unwrap_or_default())
                 } else {
                     report.outcome()
                 };
@@ -350,6 +350,7 @@ impl Worker {
             params: &params,
             inputs: &inputs,
             shares: &shares,
+            entrypoint: spec.entrypoint.unwrap_or_default(),
             timeout_s: spec.timeout_s,
         }
         .execute(run)

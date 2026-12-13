@@ -131,9 +131,29 @@ curl -s -H "Authorization: Bearer $KEY" "localhost:8080/v2/jobs/$JOB?wait=30"   
 
 `boxd run` is the local operator and may use any profile.
 
-Restriction controls **who may run** with a profile's libraries and data. It doesn't hide them from the scripts that do run: a script can read every library and dataset it is given.
+The **results** of a restricted profile's jobs are restricted too, on `/v1` and `/v2`. Their status, result and files are visible only to the submitting key and the profile's allowed keys; anyone else gets `404`, as for an unknown job.
+
+Restriction controls **who may run** with a profile's libraries and data and who may see the results. It doesn't hide the libraries and data from the scripts that do run: a script can read every library and dataset it is given.
 
 **Uploads of any format.** Upload CSV, JSON, Parquet or anything else with `POST /v2/files`, then name each upload in the job (`"inputs": [{"file_id": "…", "name": "trades.csv"}]`). The script reads it at `/input/trades.csv`. Share inputs (`{"share_path": "…"}`, beneath `SHARE_ROOT`) work too.
+
+## Example: CSV and Parquet with pyarrow
+
+`examples/tables` is an ordinary data job, with no quant library and no SQL. Its `tables-demo` profile has only pyarrow, and the dev image installs it. `value_trades.py` does the following:
+- **Reads** `trades.csv` and `prices.parquet`. The prices are exact `decimal128` values.
+- **Joins and values:** it joins them on the symbol and values each trade.
+- **Writes** `out/valued.parquet` and `out/by_desk.csv`.
+- **Returns** exact decimal totals.
+
+```sh
+dev/shell.sh -c 'boxd run --profile tables-demo --script examples/tables/value_trades.py \
+  --input trades.csv=examples/tables/data/trades.csv \
+  --input prices.parquet=examples/tables/data/prices.parquet --params "{\"min_value\": 10000}" --output /tmp/tables-out'
+# "result":{"trades":7,"valued":3,"unpriced":["GLOBEX"],
+#           "by_desk":{"equities":121506.0000,"rates":163840.6250},"total":285346.6250}
+```
+
+Over HTTP, upload both files with `POST /v2/files`, then name them in `inputs`. The result is the same, digit for digit; the tests check this. `examples/tables/make_prices.py` regenerates the Parquet file.
 
 ## The python-main adapter
 
@@ -157,7 +177,14 @@ The launcher runs `<environment>/.venv/bin/python -I -B /job/launcher.py`:
 
 The exit code tells you what happened:
 - an exception exits 1 with its traceback in `logs.stderr`;
-- a missing `main` or an invalid return value is an adapter error (exit 3), reported as `adapter error: see logs.stderr`.
+- a missing `main` or an invalid return value is an adapter error. The launcher exits 3 and ends stderr with a `minibox python-main: …` line, and the job reports `adapter error: see logs.stderr`. A script's own `sys.exit(3)` is an ordinary failure (`exit code 3`), not an adapter error.
+
+**Plain scripts.** With the `script` entrypoint (`boxd run --entrypoint script`, or `"entrypoint": "script"` over HTTP), the launcher runs the script top to bottom as `__main__`, like `python script.py`:
+- No `main` is needed, and none is called.
+- The script may only print or write files.
+- It reads `/job/params.json` if it wants the parameters; use `json.load(f, parse_float=Decimal)` to keep them exact.
+- A `/work/result.json` it writes is the result.
+- Its exit status is the job's: an uncaught exception gives 1, and `sys.exit(n)` gives `n`. There are no adapter errors in this mode, so exit 3 is reported as `exit code 3`.
 
 Parameters only ever travel as a file. They never appear in generated source, process arguments or logs.
 

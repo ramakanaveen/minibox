@@ -23,3 +23,21 @@ def test_requests_and_responses_keep_every_digit():
 def test_non_numbers_are_refused(bad):
     with pytest.raises(ValueError):
         client.dumps_exact({"x": bad})
+
+
+def test_profile_jobs_send_entrypoint_and_named_inputs_exactly():
+    sent = []
+
+    class Fake(client.Minibox):
+        def _call(self, method, path, body=None, ctype="application/json"):
+            sent.append((method, path, body))
+            return b'{"job_id": "j1"}'
+
+    mb = Fake("http://x")
+    assert mb.submit_profile("p", "print(1)", {"n": Decimal("1.50")}, {"t.csv": "f1", "s.csv": {"share_path": "a/s.csv"}}) == "j1"
+    mb.submit_profile("p", "print(1)", entrypoint="script", timeout_s=5)
+    first, second = (b.decode() for _, _, b in sent)
+    assert first == ('{"profile":"p","script":"print(1)","parameters":{"n":1.50},'
+                     '"inputs":[{"name":"t.csv","file_id":"f1"},{"name":"s.csv","share_path":"a/s.csv"}]}')
+    assert '"entrypoint":"script"' in second and '"limits":{"timeout_s":5}' in second
+    assert all(p == "/v2/jobs" for _, p, _ in sent)

@@ -1,0 +1,8 @@
+trade_id,desk,symbol,quantity
+1,rates,BUND,250
+2,equities,ACME,1200
+3,rates,TBOND,-400
+4,equities,INITECH,75
+5,equities,ACME,-300
+6,rates,BUND,1000
+7,credit,GLOBEX,50

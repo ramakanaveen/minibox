@@ -8,7 +8,8 @@
 //! ```text
 //! /job/script.py      the submitted script (read-only)
 //! /job/params.json    the caller's parameters (read-only)
-//! /job/launcher.py    the fixed launcher: calls main(params) once
+//! /job/launcher.py    the fixed launcher: calls main(params) once, or with the
+//!                     `script` entrypoint runs the script top to bottom
 //! /input/<name>       the profile's datasets, then the caller's inputs (read-only)
 //! <environment>       the profile's environment (read-only); /opt/runtime is not mounted
 //! /work               collected after the run; /work/result.json holds main()'s return value
@@ -35,6 +36,29 @@ const PYTHON_MAIN_LAUNCHER: &str = include_str!("../../../runtime/launchers/pyth
 
 /// Exit code of the python-main launcher for adapter errors (no main(), bad return value).
 pub const ADAPTER_ERROR_EXIT: i32 = 3;
+
+/// How a python-main job starts the submitted script.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Entrypoint {
+    /// Call `main(params)` once; its return value is the result.
+    #[default]
+    Main,
+    /// Run the script top to bottom (`python script.py`). It needs no
+    /// function: it may only print or write files. Parameters are in
+    /// /job/params.json; a /work/result.json it writes is the result.
+    Script,
+}
+
+impl Entrypoint {
+    pub fn parse(s: &str) -> Option<Entrypoint> {
+        match s {
+            "main" => Some(Entrypoint::Main),
+            "script" => Some(Entrypoint::Script),
+            _ => None,
+        }
+    }
+}
 
 /// Parameters must be a JSON object of bounded size and nesting.
 ///
@@ -117,6 +141,7 @@ pub struct Run<'a> {
     /// Share inputs: name in /input -> path beneath SHARE_ROOT, resolved by
     /// minibox strictly inside it (as for v1 jobs).
     pub shares: &'a [(String, String)],
+    pub entrypoint: Entrypoint,
     pub timeout_s: u64,
 }
 
@@ -140,19 +165,11 @@ impl Run<'_> {
     pub fn args(&self, dir: &Path) -> Vec<String> {
         let s = self.settings;
         let env = &self.profile.environment;
-        let mut a: Vec<String> = vec!["run".into(), "--json".into()];
+        let mut a = sandbox::base_args(s, self.timeout_s, &dir.join("out"));
         let mut push = |k: &str, v: String| {
             a.push(k.into());
             a.push(v);
         };
-        push("--timeout", self.timeout_s.to_string());
-        push("--work-mb", s.work_mb.to_string());
-        push("--tmp-mb", s.tmp_mb.to_string());
-        push("--nproc", s.nproc.to_string());
-        if let Some(m) = s.mem_mb {
-            push("--mem-mb", m.to_string());
-        }
-        push("--out", dir.join("out").display().to_string());
         // Only this profile's environment: not the default runtime, not other profiles.
         push("--no-ro", "/opt/runtime".into());
         push("--ro", env.display().to_string());
@@ -179,12 +196,17 @@ impl Run<'_> {
         }
         a.push("--".into());
         match self.profile.adapter {
-            Adapter::PythonMain => a.extend([
-                bin.join("python").display().to_string(),
-                "-I".into(),
-                "-B".into(),
-                "/job/launcher.py".into(),
-            ]),
+            Adapter::PythonMain => {
+                a.extend([
+                    bin.join("python").display().to_string(),
+                    "-I".into(),
+                    "-B".into(),
+                    "/job/launcher.py".into(),
+                ]);
+                if self.entrypoint == Entrypoint::Script {
+                    a.push("--script".into());
+                }
+            }
         }
         a
     }
@@ -200,10 +222,34 @@ impl Run<'_> {
     }
 }
 
+/// The launcher's adapter errors end stderr with a line starting with this.
+pub const ADAPTER_ERROR_PREFIX: &str = "minibox python-main: ";
+
 /// A run's final state and error message, the same for `boxd run` and the worker.
-pub fn outcome(report: &Report) -> (crate::model::JobState, Option<String>) {
+///
+/// Exit code 3 is an adapter error only when the launcher says so: with the
+/// `main` entrypoint, and with the launcher's own message as the last line of
+/// stderr. A script's own `sys.exit(3)` (with either entrypoint) is an
+/// ordinary failure, `exit code 3`.
+pub fn outcome(
+    report: &Report,
+    entrypoint: Entrypoint,
+) -> (crate::model::JobState, Option<String>) {
     let (state, error) = report.outcome();
-    if report.status == "exited" && report.exit_code == Some(ADAPTER_ERROR_EXIT) {
+    let from_launcher = || {
+        report
+            .stderr
+            .trim_end()
+            .rsplit('\n')
+            .next()
+            .is_some_and(|l| l.starts_with(ADAPTER_ERROR_PREFIX))
+    };
+    if entrypoint == Entrypoint::Main
+        && report.status == "exited"
+        && report.exit_code == Some(ADAPTER_ERROR_EXIT)
+        && !report.stderr_truncated
+        && from_launcher()
+    {
         return (state, Some("adapter error: see logs.stderr".into()));
     }
     (state, error)
@@ -279,6 +325,7 @@ mod tests {
             params: exact,
             inputs: &[],
             shares: &[],
+            entrypoint: Entrypoint::Main,
             timeout_s: 1,
         };
         run.prepare(&d).unwrap();
@@ -327,9 +374,19 @@ mod tests {
             params,
             inputs: &inputs,
             shares: &[("s.csv".to_string(), "team/s.csv".to_string())],
+            entrypoint: Entrypoint::Main,
             timeout_s: 20,
         };
         let a = run.args(Path::new("/tmp/run1")).join(" ");
+        assert!(a.ends_with("/job/launcher.py"), "{a}");
+        let plain = Run {
+            entrypoint: Entrypoint::Script,
+            ..run
+        };
+        assert!(plain
+            .args(Path::new("/tmp/run1"))
+            .join(" ")
+            .ends_with("-I -B /job/launcher.py --script"));
         for want in [
             "--timeout 20",
             "--out /tmp/run1/out",
@@ -346,6 +403,56 @@ mod tests {
         assert!(
             !a.contains("notional"),
             "parameters never appear in arguments"
+        );
+    }
+
+    #[test]
+    fn only_the_launcher_reports_adapter_errors() {
+        use crate::model::JobState;
+        let report = |code: i32, stderr: &str| Report {
+            status: "exited".into(),
+            exit_code: Some(code),
+            signal: None,
+            error: None,
+            duration_ms: 1,
+            stdout: String::new(),
+            stderr: stderr.into(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+            layers: json!({}),
+            outputs: vec![],
+            outputs_truncated: false,
+            denials: vec![],
+        };
+        let adapter = "minibox python-main: the script must define a function main(params)\n";
+        let ae = Some("adapter error: see logs.stderr".to_string());
+        let exit3 = Some("exit code 3".to_string());
+        assert_eq!(
+            outcome(&report(3, adapter), Entrypoint::Main),
+            (JobState::Failed, ae)
+        );
+        // A script's own sys.exit(3) is an ordinary failure, with either entrypoint.
+        assert_eq!(
+            outcome(&report(3, ""), Entrypoint::Main),
+            (JobState::Failed, exit3.clone())
+        );
+        assert_eq!(
+            outcome(&report(3, "Traceback...\nboom\n"), Entrypoint::Main).1,
+            exit3
+        );
+        assert_eq!(
+            outcome(&report(3, adapter), Entrypoint::Script).1,
+            exit3,
+            "no launcher checks in script mode"
+        );
+        assert_eq!(outcome(&report(3, ""), Entrypoint::Script).1, exit3);
+        assert_eq!(
+            outcome(&report(1, adapter), Entrypoint::Main).1.as_deref(),
+            Some("exit code 1")
+        );
+        assert_eq!(
+            outcome(&report(0, ""), Entrypoint::Script),
+            (JobState::Succeeded, None)
         );
     }
 

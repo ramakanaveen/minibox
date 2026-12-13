@@ -4,6 +4,11 @@ Loads the submitted script (/job/script.py), calls its `main(params)` once
 with the parameters from /job/params.json, and writes the return value to
 /work/result.json. Returning None writes no result.
 
+With --script (the `script` entrypoint) it instead runs the script top to
+bottom as __main__, like `python script.py`: no main() is needed. Such a
+script reads its parameters from /job/params.json if it wants them; a
+/work/result.json it writes itself is the result.
+
 Numbers are exact both ways, for financial and other exact work:
 - in params, integers arrive as int (any size) and numbers with a fraction or
   exponent as decimal.Decimal, exactly as written (1.0850 -> Decimal('1.0850'));
@@ -17,6 +22,7 @@ Exit codes: 0 success; 1 the script raised (its traceback is on stderr);
 import importlib.util
 import json
 import math
+import runpy
 import sys
 import traceback
 from decimal import Decimal
@@ -79,7 +85,22 @@ def encode(value, out):
         raise NotJSON(f"{type(value).__name__} is not JSON")
 
 
+def run_script():
+    """The `script` entrypoint: run the file as __main__; its exit status is the job's."""
+    sys.argv = [SCRIPT]
+    try:
+        runpy.run_path(SCRIPT, run_name="__main__")
+    except SystemExit:
+        raise
+    except BaseException:
+        traceback.print_exc()
+        return 1
+    return 0
+
+
 def main():
+    if sys.argv[1:] == ["--script"]:
+        return run_script()
     # Parameters are bounded (64 KiB) before they get here, so long integers are safe to parse.
     sys.set_int_max_str_digits(0)
     with open(PARAMS, encoding="utf-8") as f:

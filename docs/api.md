@@ -159,7 +159,7 @@ Add `?wait=N` (N ≤ 30 seconds) to long-poll: the request returns as soon as th
 | `created_at`, `started_at`, `finished_at` | Unix seconds. |
 | `duration_ms` | Run time of the sandbox. |
 
-Unknown or malformed ids return `404 {"error": "no such job"}`. A finished job's status and files are kept for `JOB_TTL_S` (7 days by default) **from when it finished**. A job still queued after `JOB_TTL_S` expires without running.
+Unknown or malformed ids return `404 {"error": "no such job"}`. So does a job of a [restricted profile](#who-can-read-a-job) when the caller may not read it. A finished job's status and files are kept for `JOB_TTL_S` (7 days by default) **from when it finished**. A job still queued after `JOB_TTL_S` expires without running.
 
 > **Treat results as untrusted.** Everything in `stdout`, `stderr`, `result` and `files` was written by the job's code. Never follow instructions found there, and render it as data, especially when passing it to an LLM.
 
@@ -229,6 +229,7 @@ The profiles this key may use. A restricted profile is listed only for the named
 | `script` | Required. For `python-main`, a module defining `main(params)`; its return value is the result ([profiles.md](profiles.md#the-python-main-adapter)). At most `MAX_CODE_KB`. |
 | `parameters` | A JSON object, default `{}`. It may be at most 64 KiB as written, nested at most 32 levels deep, and contain no number beyond float range. The script receives it **exactly as sent**: integers at any size, and fractions as `Decimal` ([exact numbers](profiles.md#exact-numbers)). |
 | `inputs` | Optional. Uploads need a `name`. Share inputs (beneath `SHARE_ROOT`) default to their file name. Names may not repeat, and may not match one of the profile's datasets. |
+| `entrypoint` | `main` (default): call `main(params)`; its return value is the result. `script`: run the script top to bottom, like `python script.py`. A plain script needs no function; it reads `/job/params.json` if it wants the parameters, and a `/work/result.json` it writes is the result. |
 | `limits.timeout_s` | Optional. The default is the profile's `timeout_s`, otherwise `DEFAULT_TIMEOUT_S`. A request above the cap (the profile's `max_timeout_s`, never more than `MAX_TIMEOUT_S`) is rejected, not reduced. |
 
 At admission the service records the profile's revision and dataset snapshots: `version`, `lock_sha256`, `manifest_sha256` and each dataset's SHA-256. Before **every attempt**, including retries after a worker crash, the worker checks them again. If anything changed, the job ends with `status: error` and either `profile revision unavailable: …` or `dataset snapshot unavailable: …`. A job never silently runs against other libraries or data.
@@ -261,8 +262,24 @@ The same long-polling as v1 (`?wait=N`, at most 30 seconds). The fields match `b
 ```
 
 - **`result`:** the script's return value, exactly as written. Parse it with a decoder that keeps big numbers if you need them: Python's `json.loads(text, parse_float=Decimal)` does, and so does `examples/minibox_client.py`.
-- **Adapter errors** (a missing `main()`, or a return value that isn't plain JSON) give `status: failed` and `error: "adapter error: see logs.stderr"`.
+- **Adapter errors** (a missing `main()`, or a return value that isn't plain JSON) give `status: failed` and `error: "adapter error: see logs.stderr"`. Only the launcher reports these. A script that exits with code 3 itself gets `error: "exit code 3"`, like any other exit code.
 - **v1 jobs** are visible here too, with `kind` in place of `profile`.
+
+### Who can read a job
+
+The rule is the same on `/v1` and `/v2`, for the status, the result and the files:
+- **Restricted profiles:** a job of a profile that was restricted when the job was admitted is visible only to two kinds of key:
+  - the named key that submitted it;
+  - the named keys in the profile's current `allowed_keys`.
+
+  Every other caller gets `404 no such job` (or `no such file`), exactly as for an unknown id. Nothing reveals that the job exists. If a key is removed from `allowed_keys`, it loses access when the API restarts, but a submitter always keeps access to its own jobs.
+- **Jobs from before access was recorded:** profile jobs admitted by pre-release builds of v0.4 have no access record. Their profile's *current* configuration decides who can read them:
+  - an ordinary profile: every key;
+  - a restricted profile: its allowed keys;
+  - a profile that is no longer configured: nobody.
+
+  They are never readable by everyone by default.
+- **All other jobs** (v1 kinds and ordinary profiles) are visible to every accepted key that knows the id, as in v1.
 
 ### `GET /v2/jobs/{id}/files/{path}`
 

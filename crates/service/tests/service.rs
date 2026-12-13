@@ -1354,3 +1354,402 @@ async fn profile_jobs_read_share_inputs() {
         .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
 }
+
+// ---- restricted results, plain scripts, a real CSV + Parquet job ----
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restricted_jobs_are_visible_only_to_their_keys_on_both_apis() {
+    let pf = ProfileFiles::new(
+        "1.0850",
+        "restricted = true\nallowed_keys = [\"batch\", \"audit\"]",
+    );
+    let file = pf.file();
+    let e = env_with(true, |s| {
+        s.profiles_file = file;
+        s.api_keys = vec![
+            "batch:s-batch".into(),
+            "audit:s-audit".into(),
+            "other:s-other".into(),
+            "s-plain".into(),
+        ];
+    })
+    .await;
+    let script =
+        "def main(params):\n    open('/work/secret.txt', 'w').write('42')\n    return 42\n";
+    let (s, b) = e
+        .call_as(
+            Some("s-batch"),
+            "POST",
+            "/v2/jobs",
+            v2_job("{}", script, ""),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let id = serde_json::from_slice::<Value>(&b).unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let paths = [
+        format!("/v2/jobs/{id}?wait=10"),
+        format!("/v1/jobs/{id}"),
+        format!("/v2/jobs/{id}/files/secret.txt"),
+        format!("/v1/jobs/{id}/files/secret.txt"),
+    ];
+    // The submitter and every key the profile allows can read it, through either API.
+    for key in ["s-batch", "s-audit"] {
+        for p in &paths {
+            let (s, b) = e.call_as(Some(key), "GET", p, String::new()).await;
+            assert_eq!(
+                s,
+                StatusCode::OK,
+                "{key} {p}: {}",
+                String::from_utf8_lossy(&b)
+            );
+        }
+    }
+    // Anyone else gets exactly what an unknown job gives: nothing reveals it exists.
+    let (_, unknown) = e
+        .call_as(
+            Some("s-other"),
+            "GET",
+            "/v2/jobs/00000000-0000-4000-8000-000000000000",
+            String::new(),
+        )
+        .await;
+    for key in ["s-other", "s-plain"] {
+        for p in &paths {
+            let (s, b) = e.call_as(Some(key), "GET", p, String::new()).await;
+            assert_eq!(s, StatusCode::NOT_FOUND, "{key} {p}");
+            if p.contains("/files/") {
+                assert!(String::from_utf8_lossy(&b).contains("no such file"));
+            } else {
+                assert_eq!(b, unknown, "{key} {p}");
+            }
+        }
+    }
+    // Ordinary jobs stay readable by every accepted key, as in v1.
+    let (s, b) = e
+        .call_as(
+            Some("s-plain"),
+            "POST",
+            "/v1/jobs",
+            json!({"kind": "python", "code": "print(1)"}).to_string(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let v1 = serde_json::from_slice::<Value>(&b).unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (s, _) = e
+        .call_as(
+            Some("s-other"),
+            "GET",
+            &format!("/v1/jobs/{v1}?wait=10"),
+            String::new(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plain_scripts_need_no_main_function() {
+    let pf = ProfileFiles::new("1.0850", "");
+    let file = pf.file();
+    let e = env_with(true, |s| s.profiles_file = file).await;
+    let entry = r#","entrypoint":"script""#;
+    // Prints only: no function, no result.
+    let (s, v) = e
+        .submit_v2(&v2_job(
+            "{}",
+            "import QuantLib\nprint('rate', QuantLib.getCurve('EUR').getSpot('EURUSD'))\n",
+            entry,
+        ))
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let text = e.wait_v2(v["job_id"].as_str().unwrap()).await;
+    let st: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        (st["status"].as_str(), st["logs"]["stdout"].as_str()),
+        (Some("succeeded"), Some("rate 1.0850\n")),
+        "{text}"
+    );
+    assert_eq!(st["result"], Value::Null);
+    // Reads its parameters from /job/params.json and writes its own result, exactly.
+    let script = "import json\nfrom decimal import Decimal\np = json.load(open('/job/params.json'), parse_float=Decimal)\nopen('/work/result.json', 'w').write(str(p['x'] * 3))\n";
+    let (_, v) = e
+        .submit_v2(&v2_job(r#"{"x": 0.1000000000000000000001}"#, script, entry))
+        .await;
+    let text = e.wait_v2(v["job_id"].as_str().unwrap()).await;
+    assert_eq!(raw_result(&text), "0.3000000000000000000003", "{text}");
+    // Exit status and failures are the script's own.
+    let (_, v) = e
+        .submit_v2(&v2_job(
+            "{}",
+            "import sys\nprint('bye')\nsys.exit(4)\n",
+            entry,
+        ))
+        .await;
+    let st: Value = serde_json::from_str(&e.wait_v2(v["job_id"].as_str().unwrap()).await).unwrap();
+    assert_eq!(
+        (st["status"].as_str(), st["exit_code"].as_i64()),
+        (Some("failed"), Some(4))
+    );
+    // The default entrypoint still requires main().
+    let (_, v) = e.submit_v2(&v2_job("{}", "print('no main')\n", "")).await;
+    let st: Value = serde_json::from_str(&e.wait_v2(v["job_id"].as_str().unwrap()).await).unwrap();
+    assert_eq!(st["error"], "adapter error: see logs.stderr");
+    let (s, v) = e
+        .submit_v2(&v2_job("{}", "x = 1\n", r#","entrypoint":"exec""#))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+}
+
+const VALUE_TRADES: &str = include_str!("../../../examples/tables/value_trades.py");
+const TABLES_DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/tables/data");
+
+/// The tables example over HTTP and through `boxd run`: CSV and Parquet in,
+/// Parquet and CSV out, exact decimal totals, identical results.
+#[tokio::test(flavor = "multi_thread")]
+async fn csv_and_parquet_are_processed_identically_over_http_and_locally() {
+    let e = env().await; // the dev image's profiles file, with tables-demo
+    let data = Path::new(TABLES_DATA);
+    let mut ids = Vec::new();
+    for f in ["trades.csv", "prices.parquet"] {
+        let (s, b) = e
+            .call(
+                "POST",
+                "/v2/files",
+                Body::from(std::fs::read(data.join(f)).unwrap()),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED);
+        ids.push(
+            serde_json::from_slice::<Value>(&b).unwrap()["file_id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let params = r#"{"min_value": 10000.00}"#;
+    let body = format!(
+        r#"{{"profile":"tables-demo","parameters":{params},"script":{},"inputs":[{{"file_id":"{}","name":"trades.csv"}},{{"file_id":"{}","name":"prices.parquet"}}]}}"#,
+        serde_json::to_string(VALUE_TRADES).unwrap(),
+        ids[0],
+        ids[1]
+    );
+    let (s, v) = e.submit_v2(&body).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let id = v["job_id"].as_str().unwrap().to_string();
+    let http = e.wait_v2(&id).await;
+    let expected = r#"{"trades":7,"valued":3,"unpriced":["GLOBEX"],"by_desk":{"equities":121506.0000,"rates":163840.6250},"total":285346.6250}"#;
+    assert_eq!(raw_result(&http), expected, "{http}");
+
+    // The outputs are real tables: read them back.
+    let (s, csv) = e
+        .call(
+            "GET",
+            &format!("/v2/jobs/{id}/files/out/by_desk.csv"),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        String::from_utf8(csv).unwrap(),
+        "\"desk\",\"value_sum\",\"trade_id_count\"\n\"equities\",121506.0000,1\n\"rates\",163840.6250,2\n"
+    );
+    let (s, pq) = e
+        .call(
+            "GET",
+            &format!("/v2/jobs/{id}/files/out/valued.parquet"),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let pq_path = e.dir.join("valued.parquet");
+    std::fs::write(&pq_path, pq).unwrap();
+    let out = std::process::Command::new(RUNTIME_PY)
+        .args(["-c", "import sys, pyarrow.parquet as pq; t = pq.read_table(sys.argv[1]); print(t['trade_id'].to_pylist(), [str(v) for v in t['value'].to_pylist()])"])
+        .arg(&pq_path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "[1, 2, 6] ['32768.1250', '121506.0000', '131072.5000']\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The same script, parameters and files through `boxd run`.
+    let script = e.dir.join("value_trades.py");
+    std::fs::write(&script, VALUE_TRADES).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_boxd"))
+        .args(["run", "--profile", "tables-demo", "--script"])
+        .arg(&script)
+        .args(["--params", params, "--input"])
+        .arg(format!("trades.csv={}", data.join("trades.csv").display()))
+        .arg("--input")
+        .arg(format!(
+            "prices.parquet={}",
+            data.join("prices.parquet").display()
+        ))
+        .env("MINIBOX_BIN", minibox_bin())
+        .output()
+        .unwrap();
+    let cli = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(0), "{cli}");
+    assert_eq!(raw_result(&cli), expected);
+}
+
+/// Profile-job specs written before access was recorded (no `access` field)
+/// must not become readable by everyone: their profile's current
+/// configuration decides, and an unknown profile fails closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_jobs_without_recorded_access_fail_closed() {
+    let pf = ProfileFiles::new("1.0850", "restricted = true\nallowed_keys = [\"batch\"]");
+    let file = pf.file();
+    let e = env_with(false, |s| {
+        s.profiles_file = file;
+        s.api_keys = vec!["batch:s-batch".into(), "other:s-other".into()];
+    })
+    .await;
+    let (s, b) = e
+        .call_as(
+            Some("s-batch"),
+            "POST",
+            "/v2/jobs",
+            v2_job("{}", "def main(p):\n    return 1\n", ""),
+        )
+        .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let id = serde_json::from_slice::<Value>(&b).unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let spec_path = e.dir.join("jobs").join(&id).join("spec.json");
+    let mut spec: Value = serde_json::from_slice(&std::fs::read(&spec_path).unwrap()).unwrap();
+    assert_eq!(
+        spec["access"],
+        json!({"restricted": {"owner": "batch"}}),
+        "recorded at admission"
+    );
+
+    let readable = |key: &'static str| {
+        let e = &e;
+        let id = id.clone();
+        async move {
+            let mut codes = Vec::new();
+            for p in [format!("/v1/jobs/{id}"), format!("/v2/jobs/{id}")] {
+                codes.push(e.call_as(Some(key), "GET", &p, String::new()).await.0);
+            }
+            assert!(codes[0] == codes[1], "{key}: v1 and v2 agree: {codes:?}");
+            codes[0] == StatusCode::OK
+        }
+    };
+    // As written by the previous release: no access record.
+    spec.as_object_mut().unwrap().remove("access");
+    std::fs::write(&spec_path, spec.to_string()).unwrap();
+    assert!(readable("s-batch").await, "the profile still allows batch");
+    assert!(!readable("s-other").await, "never readable by everyone");
+    // Its profile is no longer configured: nobody can read it.
+    spec["profile"]["profile"] = json!("retired-profile");
+    std::fs::write(&spec_path, spec.to_string()).unwrap();
+    assert!(!readable("s-batch").await && !readable("s-other").await);
+    // A legacy job of an ordinary profile stays readable by every accepted key.
+    let pf2 = ProfileFiles::new("1.0850", "");
+    let file2 = pf2.file();
+    let open = env_with(false, |s| {
+        s.profiles_file = file2;
+        s.api_keys = vec!["batch:s-batch".into(), "other:s-other".into()];
+    })
+    .await;
+    let (_, b) = open
+        .call_as(
+            Some("s-other"),
+            "POST",
+            "/v2/jobs",
+            v2_job("{}", "def main(p): pass", ""),
+        )
+        .await;
+    let id2 = serde_json::from_slice::<Value>(&b).unwrap()["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let p2 = open.dir.join("jobs").join(&id2).join("spec.json");
+    let mut spec2: Value = serde_json::from_slice(&std::fs::read(&p2).unwrap()).unwrap();
+    assert_eq!(spec2["access"], json!("everyone"));
+    spec2.as_object_mut().unwrap().remove("access");
+    std::fs::write(&p2, spec2.to_string()).unwrap();
+    let (s, _) = open
+        .call_as(
+            Some("s-batch"),
+            "GET",
+            &format!("/v2/jobs/{id2}"),
+            String::new(),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+/// Exit code 3 means "adapter error" only when the launcher says so: a
+/// script's own sys.exit(3) is an ordinary failure, with either entrypoint.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scripts_own_exit_code_3_is_not_an_adapter_error() {
+    let pf = ProfileFiles::new("1.0850", "");
+    let file = pf.file();
+    let e = env_with(true, |s| s.profiles_file = file).await;
+    for (script, entry, want) in [
+        (
+            "import sys\nprint('x', file=sys.stderr)\nsys.exit(3)\n",
+            r#","entrypoint":"script""#,
+            "exit code 3",
+        ),
+        (
+            "import sys\nsys.exit(3)\n",
+            r#","entrypoint":"script""#,
+            "exit code 3",
+        ),
+        (
+            "import sys\ndef main(p):\n    sys.exit(3)\n",
+            "",
+            "exit code 3",
+        ),
+        ("print('no main')\n", "", "adapter error: see logs.stderr"),
+    ] {
+        let (s, v) = e.submit_v2(&v2_job("{}", script, entry)).await;
+        assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+        let st: Value =
+            serde_json::from_str(&e.wait_v2(v["job_id"].as_str().unwrap()).await).unwrap();
+        assert_eq!(
+            (
+                st["status"].as_str(),
+                st["exit_code"].as_i64(),
+                st["error"].as_str()
+            ),
+            (Some("failed"), Some(3), Some(want)),
+            "{script}"
+        );
+    }
+    // boxd run classifies it the same way.
+    std::fs::write(pf.dir.join("exit3.py"), "import sys\nsys.exit(3)\n").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_boxd"))
+        .args([
+            "run",
+            "--profile",
+            "quant-demo",
+            "--entrypoint",
+            "script",
+            "--script",
+        ])
+        .arg(pf.dir.join("exit3.py"))
+        .env("PROFILES_FILE", pf.file())
+        .env("MINIBOX_BIN", minibox_bin())
+        .output()
+        .unwrap();
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (out.status.code(), report["error"].as_str()),
+        (Some(1), Some("exit code 3")),
+        "{report}"
+    );
+}

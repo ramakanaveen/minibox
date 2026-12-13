@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 export API_KEYS=e2e-key API_PORT=${API_PORT:-18080} PROJECT=minibox-e2e
-export MINIBOX_TARGET=runtime-demo   # the runtime image plus the quant-demo profile
+export MINIBOX_TARGET=runtime-demo   # the runtime image plus the demo profiles
 export API=http://localhost:$API_PORT
 DC=(docker compose -p "$PROJECT" -f docker-compose.yml)
 if [ -n "${NFS_SERVER:-}" ]; then

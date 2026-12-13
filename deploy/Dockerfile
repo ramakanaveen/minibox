@@ -2,7 +2,7 @@
 #   dev     - Rust toolchain + Python runtime, used by dev/shell.sh and dev/test.sh
 #   build   - compiles the release binaries
 #   runtime - slim image that runs `boxd api` or `boxd worker`
-#   runtime-demo - runtime + the quant-demo profile (used by deploy/e2e.sh); real
+#   runtime-demo - runtime + the demo profiles (used by deploy/e2e.sh); real
 #             deployments mount their own profiles instead (docs/profiles.md)
 
 # ---- Python environment that sandboxed jobs see (/opt/runtime) -------------
@@ -19,7 +19,7 @@ COPY runtime/pyproject.toml runtime/uv.lock runtime/sql_runner.py /opt/runtime/
 # (pytest, dev group) get a separate venv that never reaches the runtime image.
 RUN cd /opt/runtime && uv sync --frozen --no-cache --no-dev \
  && UV_PROJECT_ENVIRONMENT=/opt/runtime-test/.venv uv sync --frozen --no-cache
-# The quant-demo runtime profile (examples/quant), used by the tests and by
+# The demo runtime profiles (examples/quant, examples/tables), used by the tests and by
 # `boxd run --profile quant-demo` in dev/shell.sh. Built with uv like any profile;
 # the import check runs in the tests (sandboxes can't run inside docker build).
 COPY deploy/build-profile.sh /usr/local/bin/build-profile
@@ -29,6 +29,12 @@ RUN SKIP_IMPORT_CHECK=1 build-profile /tmp/quant/profile /opt/minibox-profiles/q
  && cp /tmp/quant/snapshots/demo-001/market.json /srv/minibox-snapshots/demo-001/ \
  && cp /tmp/quant/profiles.toml /etc/minibox/profiles.toml \
  && rm -rf /tmp/quant
+# tables-demo (examples/tables): pyarrow only, for ordinary CSV + Parquet scripts.
+COPY examples/tables/profile /tmp/tables-profile
+COPY examples/tables/profiles.toml /tmp/tables-profiles.toml
+RUN SKIP_IMPORT_CHECK=1 UV_CACHE_DIR=/tmp/uv-cache build-profile /tmp/tables-profile /opt/minibox-profiles/tables-demo/1 pyarrow \
+ && { echo; cat /tmp/tables-profiles.toml; } >> /etc/minibox/profiles.toml \
+ && rm -rf /tmp/tables-profile /tmp/tables-profiles.toml /tmp/uv-cache
 RUN rustup component add rustfmt clippy
 RUN useradd -m -u 1000 dev \
  && chown -R dev /usr/local/cargo \

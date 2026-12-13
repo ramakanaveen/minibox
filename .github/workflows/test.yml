@@ -16,11 +16,12 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      MINIBOX_TARGET: ${{ github.workspace }}/../cargo-target
-      MINIBOX_CARGO_REGISTRY: ${{ github.workspace }}/../cargo-registry
+      MINIBOX_TARGET: /home/runner/minibox-cache/target
+      MINIBOX_CARGO_REGISTRY: /home/runner/minibox-cache/registry
     steps:
       - uses: actions/checkout@v4
       # Compiled dependencies and downloaded crates survive between runs; only
+      # (Cache paths must be absolute without '..', or actions/cache silently saves nothing.)
       # this repository's crates are rebuilt. A new Cargo.lock starts a new cache.
       - uses: actions/cache@v4
         with:
@@ -45,8 +46,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
-      MINIBOX_TARGET: ${{ github.workspace }}/../cargo-target
-      MINIBOX_CARGO_REGISTRY: ${{ github.workspace }}/../cargo-registry
+      MINIBOX_TARGET: /home/runner/minibox-cache/target
+      MINIBOX_CARGO_REGISTRY: /home/runner/minibox-cache/registry
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache@v4

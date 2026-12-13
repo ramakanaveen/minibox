@@ -762,6 +762,37 @@ fn profiles_build_offline_publish_only_when_complete_and_check_imports_like_runs
         "crc32(b'abc') via the native library: {report:#}"
     );
 
+    // Interrupted between removing the marker and locking the top directory:
+    // runs refuse it (they accepted it before), and building again finishes publishing.
+    let run_crc = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_boxd"))
+            .args(["run", "--profile", "native-demo", "--script"])
+            .arg(base.join("crc.py"))
+            .env("PROFILES_FILE", base.join("profiles.toml"))
+            .env("MINIBOX_BIN", minibox_bin())
+            .output()
+            .unwrap();
+        let r: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.code().unwrap_or(-1), r)
+    };
+    let (code, out) = sh(Command::new("chmod").arg("u+w").arg(&nenv));
+    assert_eq!(code, 0, "{out}");
+    let (code, r) = run_crc();
+    assert_eq!(code, 2, "{r:#}");
+    assert!(
+        r["error"].as_str().unwrap().contains("still writable"),
+        "{r:#}"
+    );
+    let (code, out) = build(&base, &src, &nenv, &["nativemod"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("finished publishing"), "{out}");
+    let (code, r) = run_crc();
+    assert_eq!((code, &r["result"]), (0, &json!(891568578)), "{r:#}");
+    // Once published, building again is refused as before.
+    let (code, out) = build(&base, &src, &nenv, &["nativemod"]);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("already built"), "{out}");
+
     // A finished version is ready only once it is read-only: no build
     // marker, and nothing in it writable (symlinks aside).
     assert!(!nenv.join(".minibox-build-in-progress").exists());

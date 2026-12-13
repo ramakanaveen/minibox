@@ -18,7 +18,9 @@
 # is gone; both happen after the tree is made read-only. The build creates
 # ENVIRONMENT_DIR itself and marks it at once, and only a directory carrying
 # that marker is ever treated as an interrupted build and replaced: any other
-# existing directory is left alone and the build refused.
+# existing directory is left alone and the build refused. A build interrupted
+# after removing the marker but before locking the directory (still writable,
+# so runs refuse it) is finished by running the same command again.
 #
 # Environment:
 #   OFFLINE=1           no network: dependencies must all be wheels in the
@@ -32,7 +34,7 @@
 #                       manifest then records "import_check": "skipped".
 set -eu
 
-[ $# -ge 2 ] || { sed -n '2,32p' "$0" >&2; exit 2; }
+[ $# -ge 2 ] || { sed -n '2,34p' "$0" >&2; exit 2; }
 src=$(cd "$1" && pwd)
 env=${2%/}
 shift 2
@@ -62,6 +64,14 @@ elif [ -f "$env/$marker" ] && [ ! -L "$env/$marker" ]; then
     echo "removing an unfinished earlier build of $env" >&2
     chmod -R u+w "$env"
     rm -rf "$env"
+elif [ -e "$env/$manifest" ] && [ -n "$(find "$env" -maxdepth 0 -perm /222)" ]; then
+    # Interrupted after the marker was removed but before the top directory
+    # was locked: everything inside is already read-only; finish publishing.
+    # (Only removes write permission; nothing is deleted.)
+    find "$env" -mindepth 1 ! -type l -exec chmod a-w {} +
+    chmod a-w "$env"
+    echo "finished publishing an interrupted build of $env" >&2
+    exit 0
 elif [ -e "$env/$manifest" ]; then
     echo "$env is already built: versions are immutable; build a new version instead" >&2
     exit 1

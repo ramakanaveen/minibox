@@ -364,11 +364,49 @@ struct Manifest {
     lock_sha256: String,
 }
 
+/// Whether `dir` can still be changed: any write permission bit set, on a
+/// filesystem that isn't mounted read-only. (Read-only volumes, such as a
+/// Kubernetes `readOnly` mount, often keep `rwx` mode bits but can't change.)
+fn writable(dir: &Path) -> std::result::Result<bool, String> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if meta.permissions().mode() & 0o222 == 0 {
+        return Ok(false);
+    }
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c is a valid C string and st a valid out-pointer.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return Err(format!(
+            "{}: {}",
+            dir.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(st.f_flag & libc::ST_RDONLY == 0)
+}
+
 /// The environment's revision: (uv.lock SHA-256, manifest SHA-256).
 fn revision(p: &Profile) -> std::result::Result<(String, String), String> {
+    if !p.environment.is_dir() {
+        return Err(format!(
+            "{} is not installed (build it with deploy/build-profile.sh)",
+            p.environment.display()
+        ));
+    }
     if p.environment.join(BUILD_MARKER).exists() {
         return Err(format!(
             "{} is still being built, or its build didn't finish",
+            p.environment.display()
+        ));
+    }
+    // Published means read-only: the build removes the top directory's write
+    // bits last. A writable one is mid-publication (or was tampered with).
+    if writable(&p.environment)? {
+        return Err(format!(
+            "{} is still writable, so it isn't published yet (an interrupted \
+             build finishes publishing when deploy/build-profile.sh is run again)",
             p.environment.display()
         ));
     }
@@ -499,6 +537,9 @@ mod tests {
     struct Tmp(PathBuf);
     impl Drop for Tmp {
         fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let env = self.0.join("env");
+            let _ = std::fs::set_permissions(env, std::fs::Permissions::from_mode(0o755));
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
@@ -624,11 +665,20 @@ allowed_keys = ["batch"]
         std::fs::write(env.join(MANIFEST), m.to_string()).unwrap();
     }
 
+    /// Publish (or unpublish) an environment the way the build does: the top
+    /// directory's write bits.
+    fn set_published(env: &Path, published: bool) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if published { 0o555 } else { 0o755 };
+        std::fs::set_permissions(env, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
     fn profile(t: &Tmp) -> Profile {
         let env = t.0.join("env");
         std::fs::create_dir_all(&env).unwrap();
         std::fs::write(env.join("uv.lock"), "lock v1").unwrap();
         write_manifest(&env, "p", "1", "installed v1");
+        set_published(&env, true);
         std::fs::write(t.0.join("market.json"), r#"{"EUR":{"EURUSD":"1.0850"}}"#).unwrap();
         Profile {
             name: "p".into(),
@@ -684,6 +734,17 @@ allowed_keys = ["batch"]
         // An environment built for another profile or version is refused.
         write_manifest(&p.environment, "p", "2", "installed v1");
         assert!(format!("{:#}", resolve(&p, None).unwrap_err()).contains("was built as profile"));
+        write_manifest(&p.environment, "p", "1", "installed v1");
+        // Mid-publication (manifest in place, marker gone, top directory still
+        // writable) is not published yet: it was accepted before.
+        set_published(&p.environment, false);
+        assert!(format!("{:#}", resolve(&p, None).unwrap_err()).contains("still writable"));
+        assert!(verify(Some(&p), &r, None)
+            .unwrap_err()
+            .contains("still writable"));
+        set_published(&p.environment, true);
+        assert_eq!(verify(Some(&p), &r, None), Ok(()));
+        set_published(&p.environment, false);
         // A build still in progress (marker present, even with a manifest) is never used.
         std::fs::write(p.environment.join(BUILD_MARKER), "").unwrap();
         assert!(format!("{:#}", resolve(&p, None).unwrap_err()).contains("still being built"));
@@ -693,11 +754,14 @@ allowed_keys = ["batch"]
         std::fs::remove_file(p.environment.join(BUILD_MARKER)).unwrap();
         // A build that didn't finish (no manifest) is never used.
         std::fs::remove_file(p.environment.join(MANIFEST)).unwrap();
+        set_published(&p.environment, true);
         assert!(format!("{:#}", resolve(&p, None).unwrap_err()).contains("didn't finish"));
         assert!(verify(Some(&p), &r, None)
             .unwrap_err()
             .contains("didn't finish"));
+        set_published(&p.environment, false);
         write_manifest(&p.environment, "p", "1", "installed v1");
+        set_published(&p.environment, true);
 
         std::fs::write(t.0.join("market.json"), r#"{"EUR":{"EURUSD":"1.2000"}}"#).unwrap();
         assert!(verify(Some(&p), &r, None)
@@ -712,7 +776,9 @@ allowed_keys = ["batch"]
             "can't admit a run without its dataset"
         );
 
+        set_published(&p.environment, false);
         std::fs::remove_file(p.environment.join("uv.lock")).unwrap();
+        set_published(&p.environment, true);
         assert!(format!("{:#}", resolve(&p, None).unwrap_err()).contains("uv.lock"));
     }
 

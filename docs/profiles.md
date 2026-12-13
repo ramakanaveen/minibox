@@ -216,13 +216,18 @@ deploy/build-profile.sh examples/quant/profile /opt/minibox-profiles/quant-demo/
    3. remove the marker;
    4. lock the top directory.
 
-A version is ready only when its manifest exists and its marker is gone. Profiles refuse anything else, so a run never sees a half-built or still-writable environment.
+A version is ready only when all three hold:
+- its manifest exists;
+- its marker is gone;
+- its top directory has no write permission bits, or is on a filesystem mounted read-only (such as a read-only Kubernetes volume).
+
+Profiles refuse anything else, so a run never sees a half-built or still-writable environment.
 
 What happens when a build doesn't finish:
 - **A failed build** removes its directory.
 - **An interrupted build** (a crash or `kill -9`) leaves its marker behind, even if it got as far as writing the manifest. The next build of that version recognises the marker and replaces the directory.
 
-The top directory loses its own write permission just after the marker is removed. Everything inside it is already read-only by then.
+- **A build interrupted between removing the marker and locking the top directory** is refused by runs, because the directory is still writable. Running the same build command again finishes publishing: it only removes write bits and never deletes anything.
 
 The manifest records:
 - the profile's name and version (by default, the last two components of the path; override them with `PROFILE_NAME` and `PROFILE_VERSION`);

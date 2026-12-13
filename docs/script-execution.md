@@ -131,7 +131,7 @@ These six choices are decided. Implement them as written, so the design stays si
   - local libraries are referenced as wheels, so no build backend is needed;
   - source builds and Python downloads are refused;
   - the Python must already be present.
-- One builder per version, under a lock file. The build creates and marks its own directory (`.minibox-build-in-progress`), and only a marked directory is ever replaced. A version is ready once its manifest is in place and its marker removed, which happens after the tree is read-only.
+- One builder per version, under a lock file. The build creates and marks its own directory (`.minibox-build-in-progress`), and only a marked directory is ever replaced. A version is ready once its manifest is in place, its marker removed and its top directory read-only (or on a read-only mount). An interrupted publication is finished by running the build again.
 - Use `uv` only: no pip, no plain venv.
 
 **6. Profiles come from one TOML file, read at start-up.**
